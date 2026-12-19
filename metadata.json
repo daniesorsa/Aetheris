@@ -1,0 +1,6 @@
+{
+  "name": "Aetheris — Estudio de Música Ambiental Generativa",
+  "description": "Estudio interactivo de música ambiental generativa con 8 mundos sonoros procedurales, inspector de síntesis, motor armónico y exportación dual WAV/MP3.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
