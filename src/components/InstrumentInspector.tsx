@@ -6,8 +6,21 @@ import {
   logFreqToNorm,
   normToLogFreq,
 } from '../audio/dsp';
-import type { FilterKind, LfoTarget, WorldChannelState } from '../audio/types';
+import type {
+  FilterKind,
+  LfoTarget,
+  OscillatorWave,
+  WorldChannelState,
+  WorldId,
+} from '../audio/types';
+import { InfoTooltip } from './InfoTooltip';
 import { PrecisionSlider } from './PrecisionSlider';
+import {
+  TeAdsrDisplay,
+  TeFilterDisplay,
+  TeLfoFxDisplay,
+  TeOscMixDisplay,
+} from './SynthVisualizers';
 
 interface InstrumentInspectorProps {
   channel: WorldChannelState;
@@ -29,28 +42,32 @@ const LFO_TARGETS: readonly { id: LfoTarget; label: string }[] = [
   { id: 'volume', label: 'Volumen' },
 ];
 
+const WORLD_WAVE_PROFILE: Record<
+  WorldId,
+  { osc1: OscillatorWave; osc2?: OscillatorWave; sub: number; noise: 'none' | 'pink' | 'white' }
+> = {
+  puerto_nubes: { osc1: 'sawtooth', osc2: 'triangle', sub: 0.25, noise: 'pink' },
+  varadero_cosmico: { osc1: 'sawtooth', osc2: 'sine', sub: 0.3, noise: 'pink' },
+  matriz_blanca: { osc1: 'triangle', osc2: 'sawtooth', sub: 0.15, noise: 'pink' },
+  abismo_gigantes: { osc1: 'sine', osc2: 'triangle', sub: 0.75, noise: 'none' },
+  bovedas_laton: { osc1: 'triangle', osc2: 'sine', sub: 0, noise: 'none' },
+  atrio_aero: { osc1: 'sine', osc2: 'triangle', sub: 0, noise: 'white' },
+  margen_tinta: { osc1: 'sine', osc2: 'square', sub: 0, noise: 'none' },
+  santuario_legado: { osc1: 'triangle', osc2: 'sine', sub: 0.2, noise: 'none' },
+};
+
 export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
   channel,
   defaultChannel,
   onChange,
   onResetChannel,
 }) => {
-  // Compute SVG path for ADSR envelope curve preview
-  const { attack, decay, sustain, release } = channel.adsr;
-  const totalT = Math.max(0.5, attack + decay + 2.2 + release);
-  const w = 260;
-  const h = 56;
-  const padY = 6;
-  const usableH = h - padY * 2;
-
-  const xA = (attack / totalT) * w;
-  const xD = ((attack + decay) / totalT) * w;
-  const xS = ((attack + decay + 2.2) / totalT) * w;
-  const xR = w;
-  const yS = padY + (1 - sustain) * usableH;
-
-  const adsrPath = `M 0 ${h - padY} L ${xA.toFixed(1)} ${padY} L ${xD.toFixed(1)} ${yS.toFixed(1)} L ${xS.toFixed(1)} ${yS.toFixed(1)} L ${xR.toFixed(1)} ${h - padY}`;
-  const adsrFill = `${adsrPath} L 0 ${h - padY} Z`;
+  const waveProfile = WORLD_WAVE_PROFILE[channel.id] ?? {
+    osc1: 'sawtooth',
+    osc2: 'triangle',
+    sub: 0.2,
+    noise: 'none',
+  };
 
   return (
     <section
@@ -84,39 +101,35 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
         </button>
       </div>
 
-      {/* 4 Structured Sculpting Columns */}
+      {/* 4 Structured Sculpting Columns with TE Geometric Screens */}
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-6">
         {/* Column 1: Envolvente ADSR */}
         <div className="space-y-3">
-          <h3 className="text-xs font-semibold text-[#D6DCEB]">Envolvente (ADSR)</h3>
-
-          {/* Live SVG ADSR Curve */}
-          <div className="bg-[#0B0D13] border border-[#1B202E] rounded-md p-2">
-            <svg
-              viewBox={`0 0 ${w} ${h}`}
-              className="w-full h-14 overflow-visible"
-              aria-hidden="true"
-            >
-              <path d={adsrFill} fill={channel.color} fillOpacity={0.14} />
-              <path
-                d={adsrPath}
-                fill="none"
-                stroke={channel.color}
-                strokeWidth={1.75}
-                strokeLinejoin="round"
-              />
-            </svg>
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-xs font-semibold text-[#D6DCEB]">Envolvente (ADSR)</h3>
+            <InfoTooltip
+              label="Ayuda sobre Envolvente ADSR"
+              text="Moldea cómo nace, se sostiene y se desvanece cada nota del instrumento en el tiempo."
+            />
           </div>
+
+          <TeAdsrDisplay
+            attack={channel.adsr.attack}
+            decay={channel.adsr.decay}
+            sustain={channel.adsr.sustain}
+            release={channel.adsr.release}
+          />
 
           <PrecisionSlider
             label="Attack"
+            tooltip="Tiempo que tarda el sonido en alcanzar su volumen máximo tras dispararse una nota."
             value={channel.adsr.attack}
             min={0.005}
             max={6.0}
             step={0.005}
             displayValue={formatTimeMsOrSec(channel.adsr.attack)}
             defaultValue={defaultChannel.adsr.attack}
-            accentColor={channel.color}
+            accentColor="#FF5A1F"
             compact
             onChange={(val) =>
               onChange((prev) => ({ ...prev, adsr: { ...prev.adsr, attack: val } }))
@@ -124,13 +137,14 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
           />
           <PrecisionSlider
             label="Decay"
+            tooltip="Tiempo que tarda el volumen en bajar desde el pico inicial hasta el nivel de sustain."
             value={channel.adsr.decay}
             min={0.05}
             max={6.0}
             step={0.05}
             displayValue={formatTimeMsOrSec(channel.adsr.decay)}
             defaultValue={defaultChannel.adsr.decay}
-            accentColor={channel.color}
+            accentColor="#22D3EE"
             compact
             onChange={(val) =>
               onChange((prev) => ({ ...prev, adsr: { ...prev.adsr, decay: val } }))
@@ -138,13 +152,14 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
           />
           <PrecisionSlider
             label="Sustain"
+            tooltip="Nivel de volumen estable que mantiene el sonido mientras la nota o acorde permanece activo."
             value={channel.adsr.sustain}
             min={0}
             max={1}
             step={0.01}
             displayValue={`${Math.round(channel.adsr.sustain * 100)}%`}
             defaultValue={defaultChannel.adsr.sustain}
-            accentColor={channel.color}
+            accentColor="#F4F6FA"
             compact
             onChange={(val) =>
               onChange((prev) => ({ ...prev, adsr: { ...prev.adsr, sustain: val } }))
@@ -152,13 +167,14 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
           />
           <PrecisionSlider
             label="Release"
+            tooltip="Duración de la cola natural del instrumento una vez que la nota deja de sostenerse."
             value={channel.adsr.release}
             min={0.08}
             max={10.0}
             step={0.05}
             displayValue={formatTimeMsOrSec(channel.adsr.release)}
             defaultValue={defaultChannel.adsr.release}
-            accentColor={channel.color}
+            accentColor="#A3E635"
             compact
             onChange={(val) =>
               onChange((prev) => ({ ...prev, adsr: { ...prev.adsr, release: val } }))
@@ -167,11 +183,29 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
         </div>
 
         {/* Column 2: Filtro y Frecuencias */}
-        <div className="space-y-4">
-          <h3 className="text-xs font-semibold text-[#D6DCEB]">Filtro y Frecuencias</h3>
+        <div className="space-y-3">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-xs font-semibold text-[#D6DCEB]">Filtro y Frecuencias</h3>
+            <InfoTooltip
+              label="Ayuda sobre Filtro"
+              text="Esculpe el brillo o la calidez del timbre atenuando frecuencias graves o agudas."
+            />
+          </div>
+
+          <TeFilterDisplay
+            mode={channel.filter.type}
+            cutoffHz={channel.filter.cutoff}
+            resonance={channel.filter.resonance}
+          />
 
           <div className="space-y-1.5">
-            <span className="text-xs text-[#9AA3B8]">Tipo de filtro</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-[#9AA3B8]">Tipo de filtro</span>
+              <InfoTooltip
+                label="Ayuda sobre Tipo de filtro"
+                text="Lowpass recorta agudos para dar calidez, Bandpass enfoca medios y Highpass limpia graves."
+              />
+            </div>
             <div className="grid grid-cols-3 gap-1 p-1 rounded-md bg-[#0B0D13] border border-[#1B202E]">
               {FILTER_TYPES.map((ft) => {
                 const active = channel.filter.type === ft.id;
@@ -201,13 +235,14 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
 
           <PrecisionSlider
             label="Frecuencia de corte (Cutoff)"
+            tooltip="Punto exacto en Hz donde el filtro empieza a atenuar el espectro del sonido."
             value={logFreqToNorm(channel.filter.cutoff)}
             min={0}
             max={1}
             step={0.002}
             displayValue={formatHz(channel.filter.cutoff)}
             defaultValue={logFreqToNorm(defaultChannel.filter.cutoff)}
-            accentColor={channel.color}
+            accentColor="#FF5A1F"
             onChange={(norm) =>
               onChange((prev) => ({
                 ...prev,
@@ -218,13 +253,14 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
 
           <PrecisionSlider
             label="Resonancia (Q)"
+            tooltip="Enfatiza un pico de frecuencias justo alrededor del corte para lograr un timbre más vocal o cristalino."
             value={channel.filter.resonance}
             min={0.3}
             max={14}
             step={0.1}
             displayValue={`${channel.filter.resonance.toFixed(1)} Q`}
             defaultValue={defaultChannel.filter.resonance}
-            accentColor={channel.color}
+            accentColor="#22D3EE"
             onChange={(val) =>
               onChange((prev) => ({
                 ...prev,
@@ -235,13 +271,38 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
         </div>
 
         {/* Column 3: Tono, Octava y Detune */}
-        <div className="space-y-4">
-          <h3 className="text-xs font-semibold text-[#D6DCEB]">Tono y Carácter Analógico</h3>
+        <div className="space-y-3">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-xs font-semibold text-[#D6DCEB]">Tono y Carácter Analógico</h3>
+            <InfoTooltip
+              label="Ayuda sobre Tono y Carácter"
+              text="Ajusta la altura tonal por octavas y la micro-desafinación coral que da cuerpo analógico."
+            />
+          </div>
+
+          <TeOscMixDisplay
+            osc1Wave={waveProfile.osc1}
+            osc1Octave={channel.pitch.octave}
+            osc2Wave={waveProfile.osc2}
+            osc2Octave={channel.pitch.octave}
+            oscMix={0.45}
+            detuneCents={channel.pitch.detune}
+            subLevel={waveProfile.sub}
+            noiseType={waveProfile.noise}
+            noiseLevel={waveProfile.noise === 'none' ? 0 : 0.14}
+            label="OSC • TIMBRE"
+          />
 
           <div className="space-y-1.5">
             <div className="flex items-center justify-between">
-              <span className="text-xs text-[#9AA3B8]">Octava</span>
-              <span className="font-mono text-xs text-[#E6E9F0]">
+              <div className="flex items-center gap-1.5">
+                <span className="text-xs text-[#9AA3B8]">Octava</span>
+                <InfoTooltip
+                  label="Ayuda sobre Octava"
+                  text="Desplaza toda esta capa hacia registros más graves (-2/-1) o más brillantes (+1/+2)."
+                />
+              </div>
+              <span className="font-mono text-xs text-[#E6E9F0] tabular-nums">
                 {channel.pitch.octave > 0 ? `+${channel.pitch.octave}` : channel.pitch.octave}
               </span>
             </div>
@@ -274,13 +335,14 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
 
           <PrecisionSlider
             label="Detune analógico (grosor coral)"
+            tooltip="Separa ligeramente la afinación de las voces en cents para crear amplitud estéreo y calidez coral."
             value={channel.pitch.detune}
             min={0}
             max={50}
             step={1}
             displayValue={`${Math.round(channel.pitch.detune)} cents`}
             defaultValue={defaultChannel.pitch.detune}
-            accentColor={channel.color}
+            accentColor="#22D3EE"
             onChange={(val) =>
               onChange((prev) => ({
                 ...prev,
@@ -288,52 +350,34 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
               }))
             }
           />
-
-          <div className="pt-2 border-t border-[#1C2130] space-y-3">
-            <h4 className="text-xs font-semibold text-[#D6DCEB]">Envíos de Efectos (Sends)</h4>
-            <PrecisionSlider
-              label="Reverb Send"
-              value={channel.sends.reverb}
-              min={0}
-              max={1}
-              step={0.01}
-              displayValue={`${Math.round(channel.sends.reverb * 100)}%`}
-              defaultValue={defaultChannel.sends.reverb}
-              accentColor={channel.color}
-              compact
-              onChange={(val) =>
-                onChange((prev) => ({
-                  ...prev,
-                  sends: { ...prev.sends, reverb: val },
-                }))
-              }
-            />
-            <PrecisionSlider
-              label="Delay Send"
-              value={channel.sends.delay}
-              min={0}
-              max={1}
-              step={0.01}
-              displayValue={`${Math.round(channel.sends.delay * 100)}%`}
-              defaultValue={defaultChannel.sends.delay}
-              accentColor={channel.color}
-              compact
-              onChange={(val) =>
-                onChange((prev) => ({
-                  ...prev,
-                  sends: { ...prev.sends, delay: val },
-                }))
-              }
-            />
-          </div>
         </div>
 
-        {/* Column 4: Modulación LFO */}
-        <div className="space-y-4">
-          <h3 className="text-xs font-semibold text-[#D6DCEB]">Modulación LFO</h3>
+        {/* Column 4: Modulación LFO & Envíos Espaciales */}
+        <div className="space-y-3">
+          <div className="flex items-center gap-1.5">
+            <h3 className="text-xs font-semibold text-[#D6DCEB]">Modulación LFO y Espacio</h3>
+            <InfoTooltip
+              label="Ayuda sobre LFO y Envíos"
+              text="Aplica movimiento cíclico orgánico al timbre y controla cuánto viaja hacia la Reverb y el Delay."
+            />
+          </div>
+
+          <TeLfoFxDisplay
+            lfoRate={channel.lfo.rate}
+            lfoDepth={channel.lfo.depth}
+            lfoTarget={channel.lfo.target}
+            reverbSend={channel.sends.reverb}
+            delaySend={channel.sends.delay}
+          />
 
           <div className="space-y-1.5">
-            <span className="text-xs text-[#9AA3B8]">Destino de respiración</span>
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs text-[#9AA3B8]">Destino de respiración</span>
+              <InfoTooltip
+                label="Ayuda sobre Destino LFO"
+                text="Elige si el LFO abre y cierra el filtro suavemente o genera un trémolo en el volumen."
+              />
+            </div>
             <div className="grid grid-cols-2 gap-1 p-1 rounded-md bg-[#0B0D13] border border-[#1B202E]">
               {LFO_TARGETS.map((t) => {
                 const active = channel.lfo.target === t.id;
@@ -361,39 +405,84 @@ export const InstrumentInspector: React.FC<InstrumentInspectorProps> = ({
             </div>
           </div>
 
-          <PrecisionSlider
-            label="Velocidad LFO"
-            value={channel.lfo.rate}
-            min={0.04}
-            max={6.0}
-            step={0.02}
-            displayValue={`${channel.lfo.rate.toFixed(2)} Hz`}
-            defaultValue={defaultChannel.lfo.rate}
-            accentColor={channel.color}
-            onChange={(val) =>
-              onChange((prev) => ({
-                ...prev,
-                lfo: { ...prev.lfo, rate: val },
-              }))
-            }
-          />
+          <div className="grid grid-cols-2 gap-3">
+            <PrecisionSlider
+              label="Ritmo LFO"
+              tooltip="Frecuencia en Hz de cada ciclo de respiración del oscilador de baja frecuencia."
+              value={channel.lfo.rate}
+              min={0.04}
+              max={6.0}
+              step={0.02}
+              displayValue={`${channel.lfo.rate.toFixed(2)} Hz`}
+              defaultValue={defaultChannel.lfo.rate}
+              accentColor="#A3E635"
+              compact
+              onChange={(val) =>
+                onChange((prev) => ({
+                  ...prev,
+                  lfo: { ...prev.lfo, rate: val },
+                }))
+              }
+            />
 
-          <PrecisionSlider
-            label="Profundidad LFO"
-            value={channel.lfo.depth}
-            min={0}
-            max={1}
-            step={0.01}
-            displayValue={`${Math.round(channel.lfo.depth * 100)}%`}
-            defaultValue={defaultChannel.lfo.depth}
-            accentColor={channel.color}
-            onChange={(val) =>
-              onChange((prev) => ({
-                ...prev,
-                lfo: { ...prev.lfo, depth: val },
-              }))
-            }
-          />
+            <PrecisionSlider
+              label="Nivel LFO"
+              tooltip="Intensidad del movimiento aplicado al filtro o al volumen por el LFO."
+              value={channel.lfo.depth}
+              min={0}
+              max={1}
+              step={0.01}
+              displayValue={`${Math.round(channel.lfo.depth * 100)}%`}
+              defaultValue={defaultChannel.lfo.depth}
+              accentColor="#A3E635"
+              compact
+              onChange={(val) =>
+                onChange((prev) => ({
+                  ...prev,
+                  lfo: { ...prev.lfo, depth: val },
+                }))
+              }
+            />
+          </div>
+
+          <div className="grid grid-cols-2 gap-3 pt-1.5 border-t border-[#1C2130]">
+            <PrecisionSlider
+              label="Reverb Send"
+              tooltip="Cantidad de señal enviada al bus de reverberación global para crear profundidad espacial."
+              value={channel.sends.reverb}
+              min={0}
+              max={1}
+              step={0.01}
+              displayValue={`${Math.round(channel.sends.reverb * 100)}%`}
+              defaultValue={defaultChannel.sends.reverb}
+              accentColor="#22D3EE"
+              compact
+              onChange={(val) =>
+                onChange((prev) => ({
+                  ...prev,
+                  sends: { ...prev.sends, reverb: val },
+                }))
+              }
+            />
+            <PrecisionSlider
+              label="Delay Send"
+              tooltip="Cantidad de señal enviada al eco estéreo ping-pong sincronizado al tempo."
+              value={channel.sends.delay}
+              min={0}
+              max={1}
+              step={0.01}
+              displayValue={`${Math.round(channel.sends.delay * 100)}%`}
+              defaultValue={defaultChannel.sends.delay}
+              accentColor="#FF5A1F"
+              compact
+              onChange={(val) =>
+                onChange((prev) => ({
+                  ...prev,
+                  sends: { ...prev.sends, delay: val },
+                }))
+              }
+            />
+          </div>
         </div>
       </div>
     </section>

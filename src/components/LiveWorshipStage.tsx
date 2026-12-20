@@ -229,7 +229,7 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
   const isNextCustomBeats =
     !baseActive && Math.abs(telemetry.nextChordBeats - telemetry.nextSectionDefaultBeats) > 0.001;
   const isSplitBarChord = !baseActive && telemetry.chordBeats < telemetry.beatsPerBar - 0.001;
-  const smoothStopSec = state.master.smoothStopSec ?? 2.5;
+  const smoothStopSec = Math.max(4, Math.min(6, state.master.smoothStopSec ?? 4.5));
   const lowPassHz = state.master.lowPassHz ?? 18000;
   const highPassHz = state.master.highPassHz ?? 24;
   const eq = state.master.eq ?? { lowDb: 0, midDb: 0, highDb: 0 };
@@ -318,7 +318,7 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
                 }}
                 title={
                   isPlaying
-                    ? `Clic: descenso gradual (${smoothStopSec}s) · Doble clic o Esc: parada rápida (0.3s)`
+                    ? `Clic: detención orgánica (${smoothStopSec.toFixed(1)}s + colas wet) · Doble clic o Esc: parada rápida (0.4s)`
                     : 'Iniciar ejecución en vivo [Espacio]'
                 }
                 className={`inline-flex items-center gap-2 px-5 py-2.5 rounded-md text-sm font-semibold transition-all whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A94C] ${
@@ -608,13 +608,13 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
               onChange={onChangeMasterVolume}
             />
             <PrecisionSlider
-              label="Descenso Smooth Stop"
+              label="Organic Stop (4–6s)"
               value={smoothStopSec}
-              min={1}
-              max={5}
-              step={0.5}
+              min={4}
+              max={6}
+              step={0.25}
               displayValue={`${smoothStopSec.toFixed(1)} s`}
-              defaultValue={2.5}
+              defaultValue={4.5}
               compact
               onChange={onChangeSmoothStopSec}
             />

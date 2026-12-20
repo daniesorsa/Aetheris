@@ -283,13 +283,14 @@ export const EffectsMasterPanel: React.FC<EffectsMasterPanelProps> = ({
 
           <div className="pt-2 border-t border-[#1C2130]">
             <PrecisionSlider
-              label="Descenso gradual al detener (Smooth Stop)"
-              value={master.smoothStopSec ?? 2.5}
-              min={1}
-              max={5}
-              step={0.5}
-              displayValue={`${(master.smoothStopSec ?? 2.5).toFixed(1)} s`}
-              defaultValue={2.5}
+              label="Detener orgánico ultra-suave (Organic Stop)"
+              tooltip="Cierra gradualmente el brillo del filtro LPF y el bus seco mientras las colas de Reverb y Delay se desvanecen solas."
+              value={Math.max(4, Math.min(6, master.smoothStopSec ?? 4.5))}
+              min={4}
+              max={6}
+              step={0.25}
+              displayValue={`${Math.max(4, Math.min(6, master.smoothStopSec ?? 4.5)).toFixed(1)} s`}
+              defaultValue={4.5}
               compact
               onChange={(val) => onChangeMaster((prev) => ({ ...prev, smoothStopSec: val }))}
             />

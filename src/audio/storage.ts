@@ -30,9 +30,16 @@ export function normalizeStudioState(candidate: unknown): StudioState | null {
     };
   }
 
+  const rawStepCount = Number(raw.harmony.stepCount);
+  const validStepCount =
+    rawStepCount === 4 || rawStepCount === 5 || rawStepCount === 6 || rawStepCount === 8
+      ? rawStepCount
+      : base.harmony.stepCount;
+
   base.harmony = {
     ...base.harmony,
     ...raw.harmony,
+    stepCount: validStepCount,
     steps:
       Array.isArray(raw.harmony.steps) && raw.harmony.steps.length >= 4
         ? raw.harmony.steps.map((s) => ({
@@ -40,6 +47,20 @@ export function normalizeStudioState(candidate: unknown): StudioState | null {
             extension: s.extension ?? 'triad',
           }))
         : base.harmony.steps,
+    randomBars: {
+      ...(base.harmony.randomBars ?? { enabled: false, minBars: 1, maxBars: 4, rollSeed: 101 }),
+      ...(raw.harmony.randomBars ?? {}),
+    },
+    tension: raw.harmony.tension
+      ? {
+          ...base.harmony.tension!,
+          ...raw.harmony.tension,
+          sections:
+            Array.isArray(raw.harmony.tension.sections) && raw.harmony.tension.sections.length > 0
+              ? raw.harmony.tension.sections
+              : base.harmony.tension!.sections,
+        }
+      : base.harmony.tension,
   };
 
   if (raw.reverb) {
@@ -52,6 +73,10 @@ export function normalizeStudioState(candidate: unknown): StudioState | null {
     base.master = {
       ...base.master,
       ...raw.master,
+      smoothStopSec:
+        typeof raw.master.smoothStopSec === 'number'
+          ? Math.max(4, Math.min(6, raw.master.smoothStopSec))
+          : base.master.smoothStopSec,
       eq: {
         ...(base.master.eq ?? { lowDb: 0, midDb: 0, highDb: 0 }),
         ...(raw.master.eq ?? {}),

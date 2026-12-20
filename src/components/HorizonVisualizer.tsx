@@ -251,7 +251,7 @@ export const HorizonVisualizer: React.FC<HorizonVisualizerProps> = ({
   const chordSymbol = isPlaying ? liveChord.symbol : staticVoicing.symbol;
   const chordRoman = isPlaying ? liveChord.roman : staticVoicing.roman;
   const scaleLabel = SCALE_DEFINITIONS[state.harmony.scale].label;
-  const smoothStopSec = state.master.smoothStopSec ?? 2.5;
+  const smoothStopSec = Math.max(4, Math.min(6, state.master.smoothStopSec ?? 4.5));
 
   return (
     <section
@@ -321,7 +321,7 @@ export const HorizonVisualizer: React.FC<HorizonVisualizerProps> = ({
               data-testid="play-toggle-btn"
               title={
                 isPlaying
-                  ? `Clic: descenso gradual (${smoothStopSec.toFixed(1)}s) · Doble clic o Esc: parada rápida (0.3s)`
+                  ? `Clic: detención orgánica (${smoothStopSec.toFixed(1)}s + colas wet) · Doble clic o Esc: parada rápida (0.4s)`
                   : 'Reproducir estudio generativo [Espacio]'
               }
               className={`inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-semibold transition-all whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#E5A94C] ${

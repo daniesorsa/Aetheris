@@ -1,4 +1,6 @@
+import { getWorldRole } from './customSounds';
 import { createPrng, hashSeed } from './prng';
+import { computeStepBarDurations, evaluateTensionAtBar } from './tensionEngine';
 import type {
   ChordExtension,
   ChordStep,
@@ -6,6 +8,7 @@ import type {
   PlannedChordWindow,
   PlannedNoteEvent,
   PlannedTimeline,
+  ProgressionStepCount,
   RootNote,
   ScaleType,
   StudioState,
@@ -76,9 +79,12 @@ export interface ProgressionPreset {
   id: string;
   name: string;
   subtitle: string;
+  subtitlesByCount: Record<4 | 5 | 6, string>;
   recommendedScale: ScaleType;
   recommendedRoot: RootNote;
   steps4: ChordStep[];
+  steps5: ChordStep[];
+  steps6: ChordStep[];
   steps8: ChordStep[];
 }
 
@@ -87,6 +93,11 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
     id: 'contemplativa',
     name: 'Contemplativa',
     subtitle: 'i - VI - III - VII',
+    subtitlesByCount: {
+      4: 'i - VI - III - VII',
+      5: 'i - VI - III - iv - VII',
+      6: 'i - VI - III - VII - iv - Vsus4',
+    },
     recommendedScale: 'natural_minor',
     recommendedRoot: 'A',
     steps4: [
@@ -94,6 +105,21 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
       { degree: 5, extension: 'maj7' },
       { degree: 2, extension: 'add9' },
       { degree: 6, extension: 'sus2' },
+    ],
+    steps5: [
+      { degree: 0, extension: 'triad' },
+      { degree: 5, extension: 'maj7' },
+      { degree: 2, extension: 'add9' },
+      { degree: 3, extension: '7' },
+      { degree: 6, extension: 'sus2' },
+    ],
+    steps6: [
+      { degree: 0, extension: 'triad' },
+      { degree: 5, extension: 'maj7' },
+      { degree: 2, extension: 'add9' },
+      { degree: 6, extension: 'sus2' },
+      { degree: 3, extension: '7' },
+      { degree: 4, extension: 'sus4' },
     ],
     steps8: [
       { degree: 0, extension: 'triad' },
@@ -110,11 +136,31 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
     id: 'espacial_epica',
     name: 'Espacial / Épica',
     subtitle: 'i - VII - iv - v',
+    subtitlesByCount: {
+      4: 'i - VII - iv - v',
+      5: 'i - VII - VI - iv - v',
+      6: 'i - VII - VI - III - iv - v',
+    },
     recommendedScale: 'natural_minor',
     recommendedRoot: 'D',
     steps4: [
       { degree: 0, extension: 'sus2' },
       { degree: 6, extension: 'add9' },
+      { degree: 3, extension: '7' },
+      { degree: 4, extension: 'triad' },
+    ],
+    steps5: [
+      { degree: 0, extension: 'sus2' },
+      { degree: 6, extension: 'add9' },
+      { degree: 5, extension: 'maj7' },
+      { degree: 3, extension: '7' },
+      { degree: 4, extension: 'sus4' },
+    ],
+    steps6: [
+      { degree: 0, extension: 'sus2' },
+      { degree: 6, extension: 'add9' },
+      { degree: 5, extension: 'maj7' },
+      { degree: 2, extension: 'add9' },
       { degree: 3, extension: '7' },
       { degree: 4, extension: 'triad' },
     ],
@@ -133,6 +179,11 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
     id: 'nostalgia_aero',
     name: 'Nostalgia Aero Y2K',
     subtitle: 'Imaj7 - IVmaj7 - vi7 - Vadd9',
+    subtitlesByCount: {
+      4: 'Imaj7 - IVmaj7 - vi7 - Vadd9',
+      5: 'Imaj7 - IVmaj7 - ii7 - vi7 - Vadd9',
+      6: 'Imaj7 - iii7 - IVmaj7 - ii7 - vi7 - Vsus2',
+    },
     recommendedScale: 'major',
     recommendedRoot: 'F',
     steps4: [
@@ -140,6 +191,21 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
       { degree: 3, extension: 'maj7' },
       { degree: 5, extension: '7' },
       { degree: 4, extension: 'add9' },
+    ],
+    steps5: [
+      { degree: 0, extension: 'maj7' },
+      { degree: 3, extension: 'maj7' },
+      { degree: 1, extension: '7' },
+      { degree: 5, extension: '7' },
+      { degree: 4, extension: 'add9' },
+    ],
+    steps6: [
+      { degree: 0, extension: 'maj7' },
+      { degree: 2, extension: '7' },
+      { degree: 3, extension: 'maj7' },
+      { degree: 1, extension: '7' },
+      { degree: 5, extension: '7' },
+      { degree: 4, extension: 'sus2' },
     ],
     steps8: [
       { degree: 0, extension: 'maj7' },
@@ -156,11 +222,31 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
     id: 'onirica_lidia',
     name: 'Onírica Lidia',
     subtitle: 'I - II - vii - I',
+    subtitlesByCount: {
+      4: 'I - II - vii - I',
+      5: 'I - II - Vadd9 - vii - I',
+      6: 'Imaj7 - IIadd9 - vi7 - Vadd9 - vii7 - Isus2',
+    },
     recommendedScale: 'lydian',
     recommendedRoot: 'C',
     steps4: [
       { degree: 0, extension: 'maj7' },
       { degree: 1, extension: 'add9' },
+      { degree: 6, extension: '7' },
+      { degree: 0, extension: 'sus2' },
+    ],
+    steps5: [
+      { degree: 0, extension: 'maj7' },
+      { degree: 1, extension: 'add9' },
+      { degree: 4, extension: 'add9' },
+      { degree: 6, extension: '7' },
+      { degree: 0, extension: 'sus2' },
+    ],
+    steps6: [
+      { degree: 0, extension: 'maj7' },
+      { degree: 1, extension: 'add9' },
+      { degree: 5, extension: '7' },
+      { degree: 4, extension: 'add9' },
       { degree: 6, extension: '7' },
       { degree: 0, extension: 'sus2' },
     ],
@@ -179,6 +265,11 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
     id: 'minimalista_drone',
     name: 'Minimalista / Drone',
     subtitle: 'i - iv - i - VI',
+    subtitlesByCount: {
+      4: 'i - iv - i - VI',
+      5: 'isus2 - ivsus4 - i - VI - VIIsus2',
+      6: 'isus2 - i - ivsus4 - iv7 - VImaj7 - VIIsus2',
+    },
     recommendedScale: 'dorian',
     recommendedRoot: 'E',
     steps4: [
@@ -186,6 +277,21 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
       { degree: 3, extension: 'sus4' },
       { degree: 0, extension: 'triad' },
       { degree: 5, extension: 'maj7' },
+    ],
+    steps5: [
+      { degree: 0, extension: 'sus2' },
+      { degree: 3, extension: 'sus4' },
+      { degree: 0, extension: 'triad' },
+      { degree: 5, extension: 'maj7' },
+      { degree: 6, extension: 'sus2' },
+    ],
+    steps6: [
+      { degree: 0, extension: 'sus2' },
+      { degree: 0, extension: 'triad' },
+      { degree: 3, extension: 'sus4' },
+      { degree: 3, extension: '7' },
+      { degree: 5, extension: 'maj7' },
+      { degree: 6, extension: 'sus2' },
     ],
     steps8: [
       { degree: 0, extension: 'sus2' },
@@ -199,6 +305,23 @@ export const PROGRESSION_PRESETS: readonly ProgressionPreset[] = [
     ],
   },
 ];
+
+export function getPresetStepsForCount(
+  preset: ProgressionPreset,
+  count: ProgressionStepCount,
+): ChordStep[] {
+  switch (count) {
+    case 4:
+      return preset.steps4.map((s) => ({ ...s }));
+    case 5:
+      return preset.steps5.map((s) => ({ ...s }));
+    case 6:
+      return preset.steps6.map((s) => ({ ...s }));
+    case 8:
+    default:
+      return preset.steps8.map((s) => ({ ...s }));
+  }
+}
 
 const ROMAN_UPPER = ['I', 'II', 'III', 'IV', 'V', 'VI', 'VII'] as const;
 const ROMAN_LOWER = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii'] as const;
@@ -301,12 +424,71 @@ export function buildChordVoicing(
 }
 
 export function getActiveChordSteps(harmony: HarmonyState): ChordStep[] {
-  const count = harmony.stepCount === 8 ? 8 : 4;
+  const rawCount = harmony.stepCount;
+  const count = rawCount === 5 || rawCount === 6 || rawCount === 8 ? rawCount : 4;
   const result: ChordStep[] = [];
   for (let i = 0; i < count; i++) {
-    result.push(harmony.steps[i] ?? harmony.steps[i % harmony.steps.length] ?? { degree: 0, extension: 'triad' });
+    result.push(
+      harmony.steps[i] ?? harmony.steps[i % harmony.steps.length] ?? { degree: 0, extension: 'triad' },
+    );
   }
   return result;
+}
+
+export interface ProgressionBarResolution {
+  globalChordIndex: number;
+  stepIndex: number;
+  barStart: number;
+  barsLength: number;
+  isChordDownbeat: boolean;
+}
+
+/**
+ * Deterministically maps any global bar index to the active chord step, start bar,
+ * and duration in bars — works identically for fixed barsPerChord and irregular randomBars.
+ */
+export function resolveBarToProgressionStep(
+  harmony: HarmonyState,
+  barIndex: number,
+): ProgressionBarResolution {
+  const steps = getActiveChordSteps(harmony);
+  const durations = computeStepBarDurations(
+    steps.length,
+    harmony.barsPerChord,
+    harmony.randomBars,
+    harmony.seed,
+  );
+  const cycleBars = Math.max(
+    1,
+    durations.reduce((acc, b) => acc + b, 0),
+  );
+  const safeBar = Math.max(0, Math.floor(barIndex));
+  const cycleIndex = Math.floor(safeBar / cycleBars);
+  const barInCycle = safeBar % cycleBars;
+
+  let cursor = 0;
+  for (let i = 0; i < steps.length; i++) {
+    const len = durations[i];
+    if (barInCycle < cursor + len) {
+      const barStart = cycleIndex * cycleBars + cursor;
+      return {
+        globalChordIndex: cycleIndex * steps.length + i,
+        stepIndex: i,
+        barStart,
+        barsLength: len,
+        isChordDownbeat: barStart === safeBar,
+      };
+    }
+    cursor += len;
+  }
+
+  return {
+    globalChordIndex: cycleIndex * steps.length,
+    stepIndex: 0,
+    barStart: cycleIndex * cycleBars,
+    barsLength: durations[0] ?? harmony.barsPerChord,
+    isChordDownbeat: true,
+  };
 }
 
 export function secondsPerBeat(bpm: number): number {
@@ -390,6 +572,8 @@ function selectPatternNote(
 /**
  * Deterministically plans chord windows and per-world note events over
  * [startTime, startTime + duration] using only the AudioContext clock and seed.
+ * Supports 4/5/6/8-step progressions, irregular deterministic random bar durations,
+ * and gradual Tension / Section dynamic arcs (including proportional scaling on offline export).
  */
 export function planTimelineEvents(
   startTime: number,
@@ -397,16 +581,26 @@ export function planTimelineEvents(
   state: StudioState,
   seed: number,
   startBarOffset = 0,
+  exportTotalBars?: number,
 ): PlannedTimeline {
   const { harmony, channels } = state;
   const beatDur = secondsPerBeat(harmony.bpm);
   const barDur = beatDur * 4;
   const steps = getActiveChordSteps(harmony);
-  const barsPerChord = harmony.barsPerChord;
-  const chordDur = barDur * barsPerChord;
+  const stepDurations = computeStepBarDurations(
+    steps.length,
+    harmony.barsPerChord,
+    harmony.randomBars,
+    seed,
+  );
+  const cycleBars = Math.max(
+    1,
+    stepDurations.reduce((acc, b) => acc + b, 0),
+  );
 
   const endTime = startTime + Math.max(0.1, duration);
   const totalBars = Math.max(1, Math.ceil(duration / barDur));
+  const endBarOffset = startBarOffset + totalBars;
 
   const chords: PlannedChordWindow[] = [];
   const events: PlannedNoteEvent[] = [];
@@ -421,29 +615,48 @@ export function planTimelineEvents(
     return !ch.mute;
   };
 
-  // Generate chord windows covering the requested duration
-  const firstChordIndex = Math.floor(startBarOffset / barsPerChord);
-  const chordCount = Math.ceil((startBarOffset + totalBars) / barsPerChord) - firstChordIndex + 1;
+  // Build chord windows covering [startBarOffset, endBarOffset)
+  const firstRes = resolveBarToProgressionStep(harmony, startBarOffset);
+  let cursorBar = firstRes.barStart;
+  let globalChordIdx = firstRes.globalChordIndex;
 
-  for (let i = 0; i < chordCount; i++) {
-    const globalChordIdx = firstChordIndex + i;
+  while (cursorBar < endBarOffset) {
     const stepIdx = ((globalChordIdx % steps.length) + steps.length) % steps.length;
-    const barStart = globalChordIdx * barsPerChord;
+    const barsForChord = stepDurations[stepIdx] ?? harmony.barsPerChord;
+    const chordDur = barDur * barsForChord;
+    const barStart = cursorBar;
     const relativeBar = barStart - startBarOffset;
     const chordStart = startTime + relativeBar * barDur;
+
+    cursorBar += barsForChord;
+    const currentGlobalIdx = globalChordIdx;
+    globalChordIdx += 1;
 
     if (chordStart >= endTime) break;
     if (chordStart + chordDur <= startTime) continue;
 
-    const step = steps[stepIdx];
-    const baseVoicing = buildChordVoicing(harmony.rootNote, harmony.scale, step, 3);
-    const chordRng = createPrng(hashSeed(seed, globalChordIdx, 101));
+    // Evaluate Tension / Section arc for this chord's bar position
+    const tensionFrame = evaluateTensionAtBar(
+      harmony.tension,
+      barStart,
+      seed,
+      harmony.randomBars,
+      exportTotalBars,
+    );
+
+    const rawStep = steps[stepIdx];
+    const effectiveStep: ChordStep = tensionFrame.forceTonicChord
+      ? { degree: 0, extension: rawStep.extension === '7' ? 'maj7' : 'triad' }
+      : rawStep;
+
+    const baseVoicing = buildChordVoicing(harmony.rootNote, harmony.scale, effectiveStep, 3);
+    const chordRng = createPrng(hashSeed(seed, currentGlobalIdx, 101));
     const evolvedNotes = evolveVoicing(
       baseVoicing.midiNotes,
       harmony.rootNote,
       harmony.scale,
       barStart,
-      harmony.mutation,
+      tensionFrame.forceTonicChord ? harmony.mutation * 0.25 : harmony.mutation,
       chordRng,
     );
 
@@ -454,64 +667,85 @@ export function planTimelineEvents(
     chords.push({
       chordIndex: stepIdx,
       barStart,
+      barsLength: barsForChord,
       startTime: clippedStart,
       duration: windowDuration,
-      step,
+      step: effectiveStep,
       midiNotes: evolvedNotes,
       symbol: baseVoicing.symbol,
       roman: baseVoicing.roman,
+      tensionArchetype: tensionFrame.active ? tensionFrame.archetype : undefined,
+      tensionLabel: tensionFrame.active ? tensionFrame.label : undefined,
     });
 
-    // Build melodic note pool across 2 octaves for arpeggio / melodic worlds
+    // If "Corte con cola" ending reached silence zone, stop spawning new notes so reverb/delay tail rings out
+    if (tensionFrame.suppressNewNotes) {
+      continue;
+    }
+
+    const effDensity = Math.max(0.05, Math.min(1, harmony.density * tensionFrame.densityFactor));
+    const roleWeightFor = (id: WorldId): number => {
+      if (!tensionFrame.active) return 1;
+      const role = channels[id].role ?? getWorldRole(id);
+      return Math.max(0, Math.min(1.15, tensionFrame.roleWeights[role] * tensionFrame.endingGainScale));
+    };
+
+    // Build melodic note pool across 2–3 octaves (expands at Climax)
     const melodicPool = [
       ...evolvedNotes,
       ...evolvedNotes.map((n) => n + 12),
+      ...(tensionFrame.octaveSpread > 0 ? [evolvedNotes[evolvedNotes.length - 1] + 24] : []),
     ].sort((a, b) => a - b);
 
     const bassMidi = baseVoicing.midiNotes[0] - 12;
 
     // 1. Puerto de las Nubes — Warm detuned analog pad swells (once per chord)
-    if (isWorldAudible('puerto_nubes') && chordStart >= startTime - 0.01) {
+    const wNubes = roleWeightFor('puerto_nubes');
+    if (isWorldAudible('puerto_nubes') && wNubes > 0.04 && chordStart >= startTime - 0.01) {
       events.push({
         worldId: 'puerto_nubes',
         time: Math.max(startTime, chordStart),
         duration: Math.min(windowDuration * 0.96, endTime - Math.max(startTime, chordStart)),
         midi: evolvedNotes[0],
         extraNotes: evolvedNotes.slice(1, 4),
-        velocity: 0.72,
+        velocity: 0.72 * wNubes,
         chordIndex: stepIdx,
         isAccent: true,
       });
     }
 
     // 2. Varadero Cósmico — Deep space drone + high crystalline overtone shimmers
-    if (isWorldAudible('varadero_cosmico')) {
+    const wCosmico = roleWeightFor('varadero_cosmico');
+    if (isWorldAudible('varadero_cosmico') && wCosmico > 0.04) {
       if (chordStart >= startTime - 0.01) {
         events.push({
           worldId: 'varadero_cosmico',
           time: Math.max(startTime, chordStart),
           duration: Math.min(windowDuration * 1.02, endTime - Math.max(startTime, chordStart)),
           midi: bassMidi,
-          extraNotes: [bassMidi + 7, evolvedNotes[evolvedNotes.length - 1] + 12],
-          velocity: 0.68,
+          extraNotes: [
+            bassMidi + 7,
+            evolvedNotes[evolvedNotes.length - 1] + (tensionFrame.octaveSpread > 0 ? 24 : 12),
+          ],
+          velocity: 0.68 * wCosmico,
           chordIndex: stepIdx,
           isAccent: true,
         });
       }
-      // High crystalline harmonics mid-chord
-      const crystalRng = createPrng(hashSeed(seed, globalChordIdx, 202));
-      const shimmerCount = Math.max(1, Math.round(barsPerChord * (0.6 + harmony.density)));
+      const crystalRng = createPrng(hashSeed(seed, currentGlobalIdx, 202));
+      const shimmerCount = Math.max(1, Math.round(barsForChord * (0.6 + effDensity)));
       for (let s = 0; s < shimmerCount; s++) {
         const t = chordStart + ((s + 0.5) / shimmerCount) * chordDur;
         if (t < startTime || t >= endTime - 0.2) continue;
-        if (crystalRng() > 0.35 + harmony.density * 0.65) continue;
-        const note = selectPatternNote(melodicPool, globalChordIdx * 3 + s, harmony.pattern, crystalRng) + 12;
+        if (crystalRng() > 0.35 + effDensity * 0.65) continue;
+        const note =
+          selectPatternNote(melodicPool, currentGlobalIdx * 3 + s, harmony.pattern, crystalRng) + 12;
         events.push({
           worldId: 'varadero_cosmico',
           time: t,
           duration: Math.min(beatDur * 3.5, endTime - t),
           midi: note,
-          velocity: 0.36 + crystalRng() * 0.22,
+          velocity: (0.36 + crystalRng() * 0.22) * wCosmico,
           chordIndex: stepIdx,
           isAccent: false,
         });
@@ -519,42 +753,48 @@ export function planTimelineEvents(
     }
 
     // 3. Matriz Blanca — Arctic wind swells + metallic radar pulses
-    if (isWorldAudible('matriz_blanca')) {
-      const windRng = createPrng(hashSeed(seed, globalChordIdx, 303));
+    const wMatriz = roleWeightFor('matriz_blanca');
+    if (isWorldAudible('matriz_blanca') && wMatriz > 0.04) {
+      const windRng = createPrng(hashSeed(seed, currentGlobalIdx, 303));
       if (chordStart >= startTime - 0.01) {
-        // Continuous wind breath for chord window
         events.push({
           worldId: 'matriz_blanca',
           time: Math.max(startTime, chordStart),
           duration: Math.min(windowDuration, endTime - Math.max(startTime, chordStart)),
           midi: evolvedNotes[0] + 12,
-          velocity: 0.55,
+          velocity: 0.55 * wMatriz,
           chordIndex: stepIdx,
-          isAccent: true, // marks wind bed
+          isAccent: true,
         });
       }
-      // Metallic radar pulses synced to beat grid
       const pulseStep = harmony.pattern === 'minimal_sparse' ? beatDur * 3 : beatDur * 1.5;
       for (let offset = beatDur * 0.5; offset < chordDur; offset += pulseStep) {
         const t = chordStart + offset;
         if (t < startTime || t >= endTime - 0.1) continue;
-        if (windRng() > 0.22 + harmony.density * 0.55) continue;
-        const radarMidi = selectPatternNote(melodicPool, Math.floor(offset / beatDur) + globalChordIdx, harmony.pattern, windRng) + 12;
+        if (windRng() > 0.22 + effDensity * 0.55) continue;
+        const radarMidi =
+          selectPatternNote(
+            melodicPool,
+            Math.floor(offset / beatDur) + currentGlobalIdx,
+            harmony.pattern,
+            windRng,
+          ) + 12;
         events.push({
           worldId: 'matriz_blanca',
           time: t,
           duration: Math.min(beatDur * 1.8, endTime - t),
           midi: radarMidi,
-          velocity: 0.28 + windRng() * 0.24,
+          velocity: (0.28 + windRng() * 0.24) * wMatriz,
           chordIndex: stepIdx,
-          isAccent: false, // marks metallic radar ping
+          isAccent: false,
         });
       }
     }
 
     // 4. Abismo de los Gigantes — Warm oceanic sub-bass + liquid resonant swells
-    if (isWorldAudible('abismo_gigantes')) {
-      const abyssRng = createPrng(hashSeed(seed, globalChordIdx, 404));
+    const wAbismo = roleWeightFor('abismo_gigantes');
+    if (isWorldAudible('abismo_gigantes') && wAbismo > 0.04) {
+      const abyssRng = createPrng(hashSeed(seed, currentGlobalIdx, 404));
       if (chordStart >= startTime - 0.01) {
         events.push({
           worldId: 'abismo_gigantes',
@@ -562,13 +802,12 @@ export function planTimelineEvents(
           duration: Math.min(windowDuration * 0.98, endTime - Math.max(startTime, chordStart)),
           midi: Math.max(28, bassMidi),
           extraNotes: [Math.max(35, bassMidi + 7)],
-          velocity: 0.82,
+          velocity: 0.82 * wAbismo,
           chordIndex: stepIdx,
           isAccent: true,
         });
       }
-      // Occasional resonant liquid swell on beat 3
-      if (barsPerChord >= 2 && abyssRng() < 0.45 + harmony.density * 0.4) {
+      if (barsForChord >= 2 && abyssRng() < 0.45 + effDensity * 0.4) {
         const swellTime = chordStart + chordDur * 0.5;
         if (swellTime >= startTime && swellTime < endTime - 0.3) {
           events.push({
@@ -576,7 +815,7 @@ export function planTimelineEvents(
             time: swellTime,
             duration: Math.min(beatDur * 4, endTime - swellTime),
             midi: Math.max(33, bassMidi + 5),
-            velocity: 0.5,
+            velocity: 0.5 * wAbismo,
             chordIndex: stepIdx,
             isAccent: false,
           });
@@ -585,8 +824,9 @@ export function planTimelineEvents(
     }
 
     // 5. Bóvedas de Latón — Organic harp arpeggios + subtle clockwork pulse
-    if (isWorldAudible('bovedas_laton')) {
-      const brassRng = createPrng(hashSeed(seed, globalChordIdx, 505));
+    const wLaton = roleWeightFor('bovedas_laton');
+    if (isWorldAudible('bovedas_laton') && wLaton > 0.04) {
+      const brassRng = createPrng(hashSeed(seed, currentGlobalIdx, 505));
       const subdiv =
         harmony.pattern === 'long_chords'
           ? beatDur * 2
@@ -599,27 +839,29 @@ export function planTimelineEvents(
         const t = chordStart + s * subdiv + jitter;
         if (t < startTime || t >= endTime - 0.05) continue;
 
-        // Subtle clockwork tick on even beats
-        if (s % 2 === 0 && brassRng() < 0.55 + harmony.density * 0.35) {
+        if (s % 2 === 0 && brassRng() < 0.55 + effDensity * 0.35) {
           events.push({
             worldId: 'bovedas_laton',
             time: t,
             duration: 0.08,
             midi: evolvedNotes[0] + 24,
-            velocity: 0.16 + (s % 4 === 0 ? 0.08 : 0),
+            velocity: (0.16 + (s % 4 === 0 ? 0.08 : 0)) * wLaton,
             chordIndex: stepIdx,
-            isAccent: false, // clockwork tick
+            isAccent: false,
           });
         }
 
-        // Organic plucked harp note
         const triggerProb =
           harmony.pattern === 'minimal_sparse'
-            ? 0.2 + harmony.density * 0.45
-            : 0.28 + harmony.density * 0.68;
+            ? 0.2 + effDensity * 0.45
+            : 0.28 + effDensity * 0.68;
         if (brassRng() <= triggerProb) {
-          let note = selectPatternNote(melodicPool, globalChordIdx * 8 + s, harmony.pattern, brassRng);
-          // Evolutionary passing note
+          let note = selectPatternNote(
+            melodicPool,
+            currentGlobalIdx * 8 + s,
+            harmony.pattern,
+            brassRng,
+          );
           if (harmony.mutation > 0.25 && brassRng() < harmony.mutation * 0.25) {
             const passDeg = Math.floor(brassRng() * 7);
             note = getScaleMidiNote(harmony.rootNote, harmony.scale, passDeg, 4);
@@ -629,17 +871,18 @@ export function planTimelineEvents(
             time: t,
             duration: Math.min(beatDur * 2.4, endTime - t),
             midi: note,
-            velocity: 0.42 + brassRng() * 0.32,
+            velocity: (0.42 + brassRng() * 0.32) * wLaton,
             chordIndex: stepIdx,
-            isAccent: true, // harp pluck
+            isAccent: true,
           });
         }
       }
     }
 
     // 6. Atrio Aero (Y2K) — Crystalline FM electric piano / watery 2000s bells
-    if (isWorldAudible('atrio_aero')) {
-      const aeroRng = createPrng(hashSeed(seed, globalChordIdx, 606));
+    const wAero = roleWeightFor('atrio_aero');
+    if (isWorldAudible('atrio_aero') && wAero > 0.04) {
+      const aeroRng = createPrng(hashSeed(seed, currentGlobalIdx, 606));
       const stepDur = harmony.pattern === 'long_chords' ? beatDur * 4 : beatDur;
       const stepsInChord = Math.floor(chordDur / stepDur);
 
@@ -654,24 +897,32 @@ export function planTimelineEvents(
             duration: Math.min(chordDur * 0.85, endTime - t),
             midi: evolvedNotes[0] + 12,
             extraNotes: evolvedNotes.slice(1, 4).map((n) => n + 12),
-            velocity: 0.56,
+            velocity: 0.56 * wAero,
             chordIndex: stepIdx,
             isAccent: true,
           });
           continue;
         }
 
-        const prob = s === 0 ? 0.85 : 0.18 + harmony.density * 0.58;
+        const prob = s === 0 ? 0.85 : 0.18 + effDensity * 0.58;
         if (aeroRng() <= prob) {
-          const note = selectPatternNote(melodicPool, globalChordIdx * 5 + s, harmony.pattern, aeroRng);
-          const dyad = s === 0 || aeroRng() < 0.3 ? [evolvedNotes[(s + 1) % evolvedNotes.length] + 12] : undefined;
+          const note = selectPatternNote(
+            melodicPool,
+            currentGlobalIdx * 5 + s,
+            harmony.pattern,
+            aeroRng,
+          );
+          const dyad =
+            s === 0 || aeroRng() < 0.3
+              ? [evolvedNotes[(s + 1) % evolvedNotes.length] + 12]
+              : undefined;
           events.push({
             worldId: 'atrio_aero',
             time: t,
             duration: Math.min(beatDur * 3.0, endTime - t),
             midi: note,
             extraNotes: dyad,
-            velocity: 0.44 + aeroRng() * 0.28,
+            velocity: (0.44 + aeroRng() * 0.28) * wAero,
             chordIndex: stepIdx,
             isAccent: s === 0,
           });
@@ -680,59 +931,74 @@ export function planTimelineEvents(
     }
 
     // 7. Margen de Tinta — Minimalist felt piano + graphite-on-paper texture
-    if (isWorldAudible('margen_tinta')) {
-      const inkRng = createPrng(hashSeed(seed, globalChordIdx, 707));
-      // Subtle paper/graphite breath bed per chord
+    const wTinta = roleWeightFor('margen_tinta');
+    if (isWorldAudible('margen_tinta') && wTinta > 0.04) {
+      const inkRng = createPrng(hashSeed(seed, currentGlobalIdx, 707));
       if (chordStart >= startTime - 0.01) {
         events.push({
           worldId: 'margen_tinta',
           time: Math.max(startTime, chordStart),
           duration: Math.min(windowDuration, endTime - Math.max(startTime, chordStart)),
           midi: evolvedNotes[0],
-          velocity: 0.22,
+          velocity: 0.22 * wTinta,
           chordIndex: stepIdx,
-          isAccent: false, // marks graphite paper texture
+          isAccent: false,
         });
       }
 
-      // Sparse, expressive piano phrases
       const pianoGrid = beatDur * (harmony.pattern === 'minimal_sparse' ? 2 : 1);
       const count = Math.floor(chordDur / pianoGrid);
       for (let s = 0; s < count; s++) {
         const t = chordStart + s * pianoGrid;
         if (t < startTime || t >= endTime - 0.1) continue;
-        const prob = s === 0 ? 0.82 : 0.14 + harmony.density * 0.48;
+        const prob = s === 0 ? 0.82 : 0.14 + effDensity * 0.48;
         if (inkRng() <= prob) {
-          const note = selectPatternNote(melodicPool, globalChordIdx * 4 + s, harmony.pattern, inkRng);
-          const extra = s === 0 && evolvedNotes.length > 2 ? [evolvedNotes[0] - 12] : undefined;
+          const note = selectPatternNote(
+            melodicPool,
+            currentGlobalIdx * 4 + s,
+            harmony.pattern,
+            inkRng,
+          );
+          const extra =
+            s === 0 && evolvedNotes.length > 2 ? [evolvedNotes[0] - 12] : undefined;
           events.push({
             worldId: 'margen_tinta',
             time: t,
             duration: Math.min(beatDur * 3.6, endTime - t),
             midi: note,
             extraNotes: extra,
-            velocity: 0.48 + inkRng() * 0.26,
+            velocity: (0.48 + inkRng() * 0.26) * wTinta,
             chordIndex: stepIdx,
-            isAccent: true, // marks piano key strike
+            isAccent: true,
           });
         }
       }
     }
 
     // 8. Santuario del Legado — Warm strings & ethereal synth choir swells
-    if (isWorldAudible('santuario_legado') && chordStart >= startTime - 0.01) {
-      const choirNotes = evolvedNotes.map((n, idx) => (idx === evolvedNotes.length - 1 ? n + 12 : n));
+    const wSantuario = roleWeightFor('santuario_legado');
+    if (
+      isWorldAudible('santuario_legado') &&
+      wSantuario > 0.04 &&
+      chordStart >= startTime - 0.01
+    ) {
+      const choirNotes = evolvedNotes.map((n, idx) =>
+        idx === evolvedNotes.length - 1 ? n + 12 : n,
+      );
       events.push({
         worldId: 'santuario_legado',
         time: Math.max(startTime, chordStart),
         duration: Math.min(windowDuration * 0.98, endTime - Math.max(startTime, chordStart)),
         midi: choirNotes[0],
         extraNotes: choirNotes.slice(1, 4),
-        velocity: 0.74,
+        velocity: 0.74 * wSantuario,
         chordIndex: stepIdx,
         isAccent: true,
       });
     }
+
+    // Safety guard against zero-bar loops
+    if (cycleBars <= 0) break;
   }
 
   events.sort((a, b) => a.time - b.time);

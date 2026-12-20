@@ -40,6 +40,7 @@ import {
   transitionStartSequenceRecording,
 } from './audio/recordingStateMachine';
 import { DEFAULT_CHORD_BLEND } from './audio/chordBlend';
+import { DEFAULT_SIMPLE_PAD_CONFIG } from './audio/simplePads';
 import {
   deleteSongFromLibrary,
   fetchSongLibrary,
@@ -64,6 +65,7 @@ import type {
   PresetDefinition,
   RecordingStatus,
   RootNote,
+  SimplePadConfig,
   SongLibraryItem,
   SonicRole,
   StudioState,
@@ -80,6 +82,7 @@ import { LiveWorshipStage } from './components/LiveWorshipStage';
 import { MixerConsole } from './components/MixerConsole';
 import { PresetsPanel } from './components/PresetsPanel';
 import { RoleSelectorBar } from './components/RoleSelectorBar';
+import { SimplePadsStage } from './components/SimplePadsStage';
 import { StudioHeader, type StudioView } from './components/StudioHeader';
 
 const LIVE_SONG_STORAGE_KEY = 'aetheris_live_song_v1';
@@ -234,6 +237,11 @@ export default function App() {
   const [liveTelemetry, setLiveTelemetry] = useState<LiveStageTelemetry>(() =>
     buildStaticTelemetry(loadSavedLiveSong(), false, 'natural'),
   );
+
+  // Minimalist "Pads Simples" stage state
+  const [simplePadConfig, setSimplePadConfig] = useState<SimplePadConfig>(() => ({
+    ...DEFAULT_SIMPLE_PAD_CONFIG,
+  }));
 
   // Presets
   const [activePresetId, setActivePresetId] = useState<string | null>('la_mesa');
@@ -434,6 +442,11 @@ export default function App() {
     }
   }, [appMode, liveSong, loopSection, baseActive, baseQuality, baseAutoCycle]);
 
+  // Push Simple Pads config smoothly to engine
+  useEffect(() => {
+    engineRef.current?.updateSimplePadConfig(simplePadConfig);
+  }, [simplePadConfig]);
+
   // Elapsed timer for active recording phases
   useEffect(() => {
     const active =
@@ -466,7 +479,7 @@ export default function App() {
     }
   }, [finalizeAndDownloadRecording]);
 
-  // Emergency fast stop (0.3s) — double-click Stop or Esc
+  // Emergency fast stop (0.4s) — double-click Stop or Esc
   const handleEmergencyStop = useCallback(async () => {
     const engine = engineRef.current;
     if (!engine) return;
@@ -477,9 +490,24 @@ export default function App() {
       }
       await finalizeAndDownloadRecording('Aetheris_EnVivo');
     }
-    engine.stopLive(0.3);
-    showNotice('Parada rápida activada (0.3 s).');
+    engine.stopLive(0.4);
+    showNotice('Parada rápida activada (0.4 s).');
   }, [finalizeAndDownloadRecording, showNotice]);
+
+  // Simple Pads config updater (auto-starts pad smoothly when user taps a key while stopped)
+  const handleSimplePadConfigChange = useCallback(
+    (patch: Partial<SimplePadConfig>, autoStart = false) => {
+      setSimplePadConfig((prev) => {
+        const next = { ...prev, ...patch };
+        engineRef.current?.updateSimplePadConfig(next);
+        return next;
+      });
+      if (autoStart && engineRef.current && !engineRef.current.getIsPlaying()) {
+        void engineRef.current.startLive(studioStateRef.current, customSoundsRef.current);
+      }
+    },
+    [],
+  );
 
   // Instant Recording ("Grabar Ahora")
   const handleToggleInstantRecord = useCallback(async () => {
@@ -912,13 +940,13 @@ export default function App() {
         return;
       }
 
-      if (e.key === 't' || e.key === 'T') {
+      if (appModeRef.current !== 'simple_pads' && (e.key === 't' || e.key === 'T')) {
         e.preventDefault();
         handleTapTempo();
         return;
       }
 
-      if (e.key === 'b' || e.key === 'B') {
+      if (appModeRef.current !== 'simple_pads' && (e.key === 'b' || e.key === 'B')) {
         e.preventDefault();
         if (appModeRef.current !== 'live') {
           setAppMode('live');
@@ -997,7 +1025,24 @@ export default function App() {
       )}
 
       <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 md:px-6 py-5 space-y-5">
-        {appMode === 'live' ? (
+        {appMode === 'simple_pads' ? (
+          <SimplePadsStage
+            state={studioState}
+            customSounds={customSounds}
+            config={simplePadConfig}
+            isPlaying={isPlaying}
+            isStopping={isStopping}
+            onConfigChange={handleSimplePadConfigChange}
+            onTogglePlay={() => void handlePlayOrSmoothStop()}
+            onEmergencyStop={() => void handleEmergencyStop()}
+            onMasterChange={(patch) =>
+              setStudioState((prev) => ({
+                ...prev,
+                master: { ...prev.master, ...patch },
+              }))
+            }
+          />
+        ) : appMode === 'live' ? (
           <LiveWorshipStage
             state={studioState}
             defaultChannels={defaultChannels}

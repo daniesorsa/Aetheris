@@ -1,4 +1,5 @@
 import React, { useId } from 'react';
+import { InfoTooltip } from './InfoTooltip';
 
 interface PrecisionSliderProps {
   label: string;
@@ -11,6 +12,7 @@ interface PrecisionSliderProps {
   defaultValue?: number;
   accentColor?: string;
   compact?: boolean;
+  tooltip?: string;
 }
 
 export const PrecisionSlider: React.FC<PrecisionSliderProps> = ({
@@ -24,19 +26,23 @@ export const PrecisionSlider: React.FC<PrecisionSliderProps> = ({
   defaultValue,
   accentColor = '#E5A94C',
   compact = false,
+  tooltip,
 }) => {
   const id = useId();
   const ratio = max > min ? Math.max(0, Math.min(1, (value - min) / (max - min))) : 0;
 
   return (
     <div className={compact ? 'space-y-1' : 'space-y-1.5'}>
-      <div className="flex items-baseline justify-between gap-2">
-        <label
-          htmlFor={id}
-          className="text-xs font-medium text-[#A4ACC0] truncate select-none"
-        >
-          {label}
-        </label>
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <label
+            htmlFor={id}
+            className="text-xs font-medium text-[#A4ACC0] truncate select-none"
+          >
+            {label}
+          </label>
+          {tooltip && <InfoTooltip text={tooltip} label={`Ayuda sobre ${label}`} />}
+        </div>
         <span className="font-mono text-xs text-[#E6E9F0] shrink-0 tabular-nums">
           {displayValue}
         </span>

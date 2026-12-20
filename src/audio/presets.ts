@@ -1,5 +1,6 @@
 import { PROGRESSION_PRESETS, ROOT_NOTES, SCALE_DEFINITIONS } from './harmony';
 import { createPrng } from './prng';
+import { createDefaultTensionStructure, DEFAULT_RANDOM_BARS } from './tensionEngine';
 import type {
   PresetDefinition,
   ScaleType,
@@ -184,6 +185,8 @@ export function createInitialStudioState(): StudioState {
       stepCount: 4,
       steps: prog.steps8.map((s) => ({ ...s })),
       barsPerChord: 2,
+      randomBars: { ...DEFAULT_RANDOM_BARS },
+      tension: createDefaultTensionStructure(),
       pattern: 'ping_pong',
       density: 0.58,
       mutation: 0.35,
@@ -222,7 +225,7 @@ export function createInitialStudioState(): StudioState {
       limiterThreshold: -6,
       fadeInSec: 4,
       fadeOutSec: 6,
-      smoothStopSec: 2.5,
+      smoothStopSec: 4.5,
     },
     roleEnabled: {
       pad: true,

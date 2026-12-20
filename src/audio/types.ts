@@ -53,7 +53,7 @@ export interface LfoParams {
 
 export type SonicRole = 'pad' | 'arpegio' | 'drone' | 'melodico' | 'textura';
 
-export type AppMode = 'studio' | 'live';
+export type AppMode = 'studio' | 'live' | 'simple_pads';
 
 export type OscillatorWave = 'sine' | 'triangle' | 'sawtooth' | 'square';
 export type NoiseColor = 'none' | 'white' | 'pink';
@@ -141,6 +141,16 @@ export interface LiveSong {
 
 export type BaseQuality = 'natural' | 'sus2' | 'sus4';
 
+export type SimplePadAlteration = 'natural' | 'sus2' | 'sus4' | 'add9' | '7' | 'maj7';
+
+export interface SimplePadConfig {
+  /** Single active pad source: "world:<worldId>" or "custom:<patchId>" */
+  sourceId: string;
+  rootNote: RootNote;
+  isMinor: boolean;
+  alteration: SimplePadAlteration;
+}
+
 export type RecordingPhase = 'IDLE' | 'RECORDING_NOW' | 'RECORDING_SEQ' | 'FINISHING_SEQUENCE' | 'SAVED';
 
 export interface RecordingStatus {
@@ -194,13 +204,54 @@ export type SequencePattern =
 
 export type BarsPerChord = 1 | 2 | 4 | 8;
 
+export type ProgressionStepCount = 4 | 5 | 6 | 8;
+
+export interface RandomBarsConfig {
+  enabled: boolean;
+  minBars: number;
+  maxBars: number;
+  rollSeed: number;
+}
+
+export type TensionArchetype =
+  | 'intro_suave'
+  | 'intro_fuerte'
+  | 'interludio'
+  | 'climax'
+  | 'bajada_suave'
+  | 'cierre';
+
+export type EndingStyle =
+  | 'desvanecimiento_etereo'
+  | 'resolucion_tonica'
+  | 'final_intimo'
+  | 'corte_con_cola';
+
+export interface TensionSectionItem {
+  id: string;
+  archetype: TensionArchetype;
+  /** Duration weight in bars (2..16) */
+  bars: number;
+  randomDuration?: boolean;
+}
+
+export interface TensionStructureState {
+  enabled: boolean;
+  linkRandomBars: boolean;
+  endingStyle: EndingStyle;
+  sections: TensionSectionItem[];
+  structureSeed: number;
+}
+
 export interface HarmonyState {
   rootNote: RootNote;
   scale: ScaleType;
   bpm: number;
-  stepCount: 4 | 8;
+  stepCount: ProgressionStepCount;
   steps: ChordStep[];
   barsPerChord: BarsPerChord;
+  randomBars?: RandomBarsConfig;
+  tension?: TensionStructureState;
   pattern: SequencePattern;
   /** Note trigger probability / activity (0 to 1) */
   density: number;
@@ -273,7 +324,7 @@ export interface MasterParams {
   fadeInSec: number;
   /** Live & default Fade-Out in seconds */
   fadeOutSec: number;
-  /** Smooth Stop fade-out duration in seconds (1 to 5, default 2.5) */
+  /** Organic Smooth Stop dry fade-out duration in seconds (4 to 6, default 4.5) */
   smoothStopSec?: number;
 }
 
@@ -309,12 +360,15 @@ export interface PresetDefinition {
 export interface PlannedChordWindow {
   chordIndex: number;
   barStart: number;
+  barsLength?: number;
   startTime: number;
   duration: number;
   step: ChordStep;
   midiNotes: number[];
   symbol: string;
   roman: string;
+  tensionArchetype?: TensionArchetype;
+  tensionLabel?: string;
 }
 
 export interface PlannedNoteEvent {

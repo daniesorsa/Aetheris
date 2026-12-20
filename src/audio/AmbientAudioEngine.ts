@@ -24,9 +24,12 @@ import {
   getActiveChordSteps,
   midiToFreq,
   planTimelineEvents,
+  resolveBarToProgressionStep,
   secondsPerBar,
 } from './harmony';
 import { WORLD_ORDER } from './presets';
+import { buildSimplePadVoicing, DEFAULT_SIMPLE_PAD_CONFIG } from './simplePads';
+import { evaluateTensionAtBar } from './tensionEngine';
 import type {
   AppMode,
   BaseQuality,
@@ -34,6 +37,7 @@ import type {
   CustomSoundPatch,
   LiveSong,
   PlannedNoteEvent,
+  SimplePadConfig,
   StudioState,
   WorldChannelState,
   WorldId,
@@ -70,6 +74,7 @@ interface EngineGraph {
   delayPanL: StereoPannerNode;
   delayPanR: StereoPannerNode;
   delayReturn: GainNode;
+  dryBus: GainNode;
   masterSum: GainNode;
   warmthLow: BiquadFilterNode;
   warmthHigh: BiquadFilterNode;
@@ -86,6 +91,12 @@ interface EngineGraph {
   pinkNoiseBuffer: AudioBuffer;
   whiteNoiseBuffer: AudioBuffer;
   irSignature: string;
+  activeVoiceEnvelopes: Set<{
+    gain: GainNode;
+    endTime: number;
+    releaseSec: number;
+    isSimplePad?: boolean;
+  }>;
 }
 
 export interface ScheduledLiveBar {
@@ -168,6 +179,47 @@ export function computeAdaptiveReleaseSec(
 }
 
 /**
+ * Pure Organic Stop timing planner.
+ * Separates dry-bus exponential decay + master LPF closing sweep from natural wet Reverb/Delay
+ * tail decay, while providing a crisp 0.4s emergency stop when requested.
+ */
+export function computeOrganicStopPlan(
+  requestedFadeSec: number,
+  reverbDecayTime: number,
+  isEmergency = false,
+): {
+  isEmergency: boolean;
+  dryFadeSec: number;
+  lpfSweepSec: number;
+  targetLpfHz: number;
+  wetTailExtraSec: number;
+  totalTeardownSec: number;
+} {
+  if (isEmergency || requestedFadeSec <= 0.55) {
+    const quick = Math.max(0.15, Math.min(0.55, requestedFadeSec));
+    return {
+      isEmergency: true,
+      dryFadeSec: quick,
+      lpfSweepSec: quick * 0.85,
+      targetLpfHz: 320,
+      wetTailExtraSec: 0.08,
+      totalTeardownSec: quick + 0.08,
+    };
+  }
+  const dryFadeSec = Math.max(4, Math.min(6, requestedFadeSec));
+  const lpfSweepSec = dryFadeSec * 0.92;
+  const wetTailExtraSec = Math.max(1.4, Math.min(4.2, reverbDecayTime * 0.55));
+  return {
+    isEmergency: false,
+    dryFadeSec,
+    lpfSweepSec,
+    targetLpfHz: 240,
+    wetTailExtraSec,
+    totalTeardownSec: dryFadeSec + wetTailExtraSec,
+  };
+}
+
+/**
  * Pure pulse-indicator calculator: maps a chord's duration in beats and elapsed beat offset
  * to the exact pulse cells displayed on stage (`1-2` for 2-beat chord, `1-2-3-4` for 4-beat, etc.).
  */
@@ -245,6 +297,9 @@ export interface LiveChordStatus {
   symbol: string;
   roman: string;
   elapsedSec: number;
+  currentChordBars?: number;
+  tensionLabel?: string;
+  tensionIntensity?: number;
 }
 
 export interface LiveStageTelemetry {
@@ -357,6 +412,11 @@ export class AmbientAudioEngine {
   private liveLastScheduledTotalChords = 1;
   private liveLastScheduledChordBeats = 4;
 
+  // Simple Pads (Stage Minimalist) state
+  private simplePadConfig: SimplePadConfig = { ...DEFAULT_SIMPLE_PAD_CONFIG };
+  private simplePadNextSustainTime = 0;
+  private simplePadPrevNotes: number[] | undefined = undefined;
+
   // Live MediaRecorder state
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
@@ -464,6 +524,11 @@ export class AmbientAudioEngine {
 
     const masterSum = ctx.createGain();
     masterSum.gain.setValueAtTime(0.9, now);
+
+    // Dry bus allows Organic Stop to gently fade dry synth output while wet Reverb/Delay tails finish naturally
+    const dryBus = ctx.createGain();
+    dryBus.gain.setValueAtTime(1.0, now);
+    dryBus.connect(masterSum);
 
     const warmthLow = ctx.createBiquadFilter();
     warmthLow.type = 'lowshelf';
@@ -609,7 +674,7 @@ export class AmbientAudioEngine {
     for (const worldId of WORLD_ORDER) {
       channels[worldId] = AmbientAudioEngine.createChannelStrip(
         ctx,
-        masterSum,
+        dryBus,
         reverbInput,
         delayInput,
       );
@@ -619,7 +684,7 @@ export class AmbientAudioEngine {
     for (const patch of options.customSounds ?? []) {
       customChannels.set(
         patch.id,
-        AmbientAudioEngine.createChannelStrip(ctx, masterSum, reverbInput, delayInput),
+        AmbientAudioEngine.createChannelStrip(ctx, dryBus, reverbInput, delayInput),
       );
     }
 
@@ -641,6 +706,7 @@ export class AmbientAudioEngine {
       delayPanL,
       delayPanR,
       delayReturn,
+      dryBus,
       masterSum,
       warmthLow,
       warmthHigh,
@@ -657,6 +723,7 @@ export class AmbientAudioEngine {
       pinkNoiseBuffer,
       whiteNoiseBuffer,
       irSignature: irSig,
+      activeVoiceEnvelopes: new Set(),
     };
 
     AmbientAudioEngine.applyStateToGraph(graph, state, options.customSounds ?? [], true);
@@ -688,6 +755,7 @@ export class AmbientAudioEngine {
     customSounds: CustomSoundPatch[] = [],
     immediate = false,
     skipMasterGain = false,
+    simplePadSourceId: string | null = null,
   ): void {
     const { ctx } = graph;
     const now = ctx.currentTime;
@@ -708,6 +776,7 @@ export class AmbientAudioEngine {
     const anyWorldSolo = WORLD_ORDER.some((id) => state.channels[id].solo);
     const anyCustomSolo = customSounds.some((p) => p.solo);
     const anySolo = anyWorldSolo || anyCustomSolo;
+    const isSimpleMode = Boolean(simplePadSourceId);
 
     for (const worldId of WORLD_ORDER) {
       const chState = state.channels[worldId];
@@ -716,8 +785,13 @@ export class AmbientAudioEngine {
       const isRoleOn = roleMap[role] !== false;
       const isChannelOn = chState.enabled !== false;
 
-      const isAudible = isRoleOn && isChannelOn && (anySolo ? chState.solo : !chState.mute);
-      const effectiveGain = isAudible ? chState.volume * 0.65 : 0.0;
+      let effectiveGain: number;
+      if (isSimpleMode) {
+        effectiveGain = simplePadSourceId === `world:${worldId}` ? Math.max(0.75, chState.volume) * 0.72 : 0.0;
+      } else {
+        const isAudible = isRoleOn && isChannelOn && (anySolo ? chState.solo : !chState.mute);
+        effectiveGain = isAudible ? chState.volume * 0.65 : 0.0;
+      }
 
       nodes.filter.type = chState.filter.type;
       setSmooth(nodes.filter.frequency, Math.max(80, Math.min(18000, chState.filter.cutoff)));
@@ -762,15 +836,21 @@ export class AmbientAudioEngine {
       if (!nodes) {
         nodes = AmbientAudioEngine.createChannelStrip(
           ctx,
-          graph.masterSum,
+          graph.dryBus,
           graph.reverbInput,
           graph.delayInput,
         );
         graph.customChannels.set(patch.id, nodes);
       }
-      const isRoleOn = roleMap[patch.role] !== false;
-      const isAudible = isRoleOn && patch.enabled && (anySolo ? patch.solo : !patch.mute);
-      const effectiveGain = isAudible ? patch.volume * 0.65 : 0.0;
+
+      let effectiveGain: number;
+      if (isSimpleMode) {
+        effectiveGain = simplePadSourceId === `custom:${patch.id}` ? Math.max(0.75, patch.volume) * 0.72 : 0.0;
+      } else {
+        const isRoleOn = roleMap[patch.role] !== false;
+        const isAudible = isRoleOn && patch.enabled && (anySolo ? patch.solo : !patch.mute);
+        effectiveGain = isAudible ? patch.volume * 0.65 : 0.0;
+      }
 
       nodes.filter.type = patch.filter.type;
       setSmooth(nodes.filter.frequency, Math.max(80, Math.min(18000, patch.filter.cutoff)));
@@ -831,7 +911,9 @@ export class AmbientAudioEngine {
     const hpfHz = Math.max(20, Math.min(2000, state.master.highPassHz ?? 24));
     const lpfHz = Math.max(200, Math.min(20000, state.master.lowPassHz ?? 18000));
     setSmooth(graph.masterHpf.frequency, hpfHz);
-    setSmooth(graph.masterLpf.frequency, lpfHz);
+    if (!skipMasterGain) {
+      setSmooth(graph.masterLpf.frequency, lpfHz);
+    }
 
     const eq = state.master.eq ?? { lowDb: 0, midDb: 0, highDb: 0 };
     setSmooth(graph.eqLow.gain, Math.max(-12, Math.min(12, eq.lowDb)));
@@ -865,6 +947,7 @@ export class AmbientAudioEngine {
       maxReleaseSec?: number;
       overrideAttackSec?: number;
       overrideReleaseSec?: number;
+      isSimplePad?: boolean;
     },
   ): void {
     const strip = graph.customChannels.get(patch.id);
@@ -905,6 +988,19 @@ export class AmbientAudioEngine {
     }
     voiceGain.gain.setValueAtTime(Math.max(0.0002, peak * s), releaseStart);
     voiceGain.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
+
+    if (graph.activeVoiceEnvelopes.size > 120) {
+      const nowT = ctx.currentTime;
+      for (const entry of graph.activeVoiceEnvelopes) {
+        if (entry.endTime < nowT) graph.activeVoiceEnvelopes.delete(entry);
+      }
+    }
+    graph.activeVoiceEnvelopes.add({
+      gain: voiceGain,
+      endTime: releaseEnd,
+      releaseSec: r,
+      isSimplePad: envelopeCaps?.isSimplePad,
+    });
 
     const register = (node: AudioScheduledSourceNode) => {
       if (trackActiveNode) trackActiveNode(node);
@@ -986,6 +1082,7 @@ export class AmbientAudioEngine {
       maxReleaseSec?: number;
       overrideAttackSec?: number;
       overrideReleaseSec?: number;
+      isSimplePad?: boolean;
     },
   ): void {
     const { ctx } = graph;
@@ -1043,6 +1140,20 @@ export class AmbientAudioEngine {
       }
       envGain.gain.setValueAtTime(Math.max(0.0002, peak * s), releaseStart);
       envGain.gain.exponentialRampToValueAtTime(0.0001, releaseEnd);
+
+      if (graph.activeVoiceEnvelopes.size > 120) {
+        const nowT = ctx.currentTime;
+        for (const entry of graph.activeVoiceEnvelopes) {
+          if (entry.endTime < nowT) graph.activeVoiceEnvelopes.delete(entry);
+        }
+      }
+      graph.activeVoiceEnvelopes.add({
+        gain: envGain,
+        endTime: releaseEnd,
+        releaseSec: r,
+        isSimplePad: envelopeCaps?.isSimplePad,
+      });
+
       return releaseEnd + 0.04;
     };
 
@@ -1575,7 +1686,9 @@ export class AmbientAudioEngine {
     });
 
     const blend = normalizeChordBlend(state.master.chordBlend);
-    const timeline = planTimelineEvents(startTime, duration, state, seed, 0);
+    const barDur = secondsPerBar(state.harmony.bpm);
+    const exportTotalBars = Math.max(1, Math.ceil(duration / barDur));
+    const timeline = planTimelineEvents(startTime, duration, state, seed, 0, exportTotalBars);
     const sustainedWorlds = new Set<WorldId>([
       'puerto_nubes',
       'santuario_legado',
@@ -1651,7 +1764,7 @@ export class AmbientAudioEngine {
             blend,
             patch.adsr.attack,
             patch.adsr.release,
-            state.harmony.barsPerChord * 4,
+            (cw.barsLength ?? state.harmony.barsPerChord) * 4,
             cw.duration,
           );
           AmbientAudioEngine.triggerCustomVoice(
@@ -1670,9 +1783,71 @@ export class AmbientAudioEngine {
       }
     }
 
+    // Schedule Tension / Section master filter & reverb automation proportionally across the entire export
+    const tension = state.harmony.tension;
+    if (tension?.enabled && tension.sections.length > 0) {
+      const baseLpf = Math.max(200, Math.min(20000, state.master.lowPassHz ?? 18000));
+      const baseRevMix = state.reverb.mix * 0.72;
+      const sampleBars = Math.min(exportTotalBars, 480);
+      const stride = Math.max(1, Math.floor(exportTotalBars / sampleBars));
+
+      graph.masterLpf.frequency.cancelScheduledValues(startTime);
+      graph.reverbReturn.gain.cancelScheduledValues(startTime);
+
+      const firstEval = evaluateTensionAtBar(
+        tension,
+        0,
+        seed,
+        state.harmony.randomBars,
+        exportTotalBars,
+      );
+      const firstLpf = Math.max(480, Math.min(baseLpf, 480 + (baseLpf - 480) * firstEval.filterFactor));
+      graph.masterLpf.frequency.setValueAtTime(firstLpf, startTime);
+      graph.reverbReturn.gain.setValueAtTime(
+        Math.min(0.95, baseRevMix * (1 + firstEval.reverbBoost)),
+        startTime,
+      );
+
+      for (let b = stride; b <= exportTotalBars; b += stride) {
+        const t = Math.min(startTime + duration, startTime + b * barDur);
+        const ev = evaluateTensionAtBar(
+          tension,
+          Math.min(b, exportTotalBars - 1),
+          seed,
+          state.harmony.randomBars,
+          exportTotalBars,
+        );
+        const targetLpf = Math.max(480, Math.min(baseLpf, 480 + (baseLpf - 480) * ev.filterFactor));
+        const targetRev = Math.min(0.95, baseRevMix * (1 + ev.reverbBoost));
+        graph.masterLpf.frequency.linearRampToValueAtTime(targetLpf, t);
+        graph.reverbReturn.gain.linearRampToValueAtTime(targetRev, t);
+      }
+    }
+
     const targetVol = Math.max(0.0001, state.master.volume);
     const safeFadeIn = Math.max(0.05, Math.min(fadeInSec, duration * 0.45));
-    const safeFadeOut = Math.max(0.05, Math.min(fadeOutSec, duration * 0.45));
+    let safeFadeOut = Math.max(0.05, Math.min(fadeOutSec, duration * 0.45));
+
+    // Shape export ending according to Tension Ending Style when enabled
+    const endingStyle = tension?.enabled ? tension.endingStyle : undefined;
+    if (endingStyle === 'desvanecimiento_etereo') {
+      safeFadeOut = Math.min(duration * 0.45, Math.max(safeFadeOut, Math.min(12, duration * 0.14)));
+      const dryFadeStart = Math.max(startTime + safeFadeIn, startTime + duration - safeFadeOut * 1.15);
+      const dryFadeEnd = Math.max(dryFadeStart + 0.2, startTime + duration - safeFadeOut * 0.28);
+      graph.dryBus.gain.setValueAtTime(1.0, dryFadeStart);
+      graph.dryBus.gain.exponentialRampToValueAtTime(0.0001, dryFadeEnd);
+      graph.masterLpf.frequency.setValueAtTime(
+        Math.max(400, state.master.lowPassHz ?? 18000),
+        dryFadeStart,
+      );
+      graph.masterLpf.frequency.exponentialRampToValueAtTime(320, startTime + duration);
+    } else if (endingStyle === 'final_intimo') {
+      safeFadeOut = Math.min(duration * 0.45, Math.max(safeFadeOut, Math.min(10, duration * 0.12)));
+    } else if (endingStyle === 'corte_con_cola') {
+      // Notes already stopped cleanly in planTimelineEvents; keep tail open until very last 1.5s
+      safeFadeOut = Math.min(safeFadeOut, Math.max(0.8, Math.min(2.2, duration * 0.08)));
+    }
+
     const fadeOutStart = Math.max(startTime + safeFadeIn, startTime + duration - safeFadeOut);
 
     graph.masterGain.gain.cancelScheduledValues(startTime);
@@ -1711,14 +1886,31 @@ export class AmbientAudioEngine {
     }
 
     if (this.isPlaying && this.graph) {
-      // Recover smoothly if user clicked Play mid-smooth-stop
+      // Recover smoothly if user clicked Play mid-organic-stop
       const now = this.liveCtx.currentTime;
+      this.graph.dryBus.gain.cancelScheduledValues(now);
+      this.graph.dryBus.gain.setTargetAtTime(1.0, now, 0.14);
       this.graph.masterGain.gain.cancelScheduledValues(now);
       this.graph.masterGain.gain.setTargetAtTime(
         Math.max(0.0001, this.currentState.master.volume),
         now,
         0.15,
       );
+      this.graph.masterLpf.frequency.cancelScheduledValues(now);
+      this.graph.masterLpf.frequency.setTargetAtTime(
+        Math.max(200, Math.min(20000, this.currentState.master.lowPassHz ?? 18000)),
+        now,
+        0.18,
+      );
+      if (this.liveConfig.mode === 'simple_pads') {
+        this.simplePadNextSustainTime = now + 0.03;
+      }
+      if (this.schedulerTimer === null) {
+        this.tickScheduler();
+        this.schedulerTimer = window.setInterval(() => {
+          this.tickScheduler();
+        }, 50);
+      }
       return;
     }
 
@@ -1727,6 +1919,17 @@ export class AmbientAudioEngine {
       enableRecorderDest: true,
       customSounds: this.customSounds,
     });
+
+    if (this.liveConfig.mode === 'simple_pads') {
+      AmbientAudioEngine.applyStateToGraph(
+        this.graph,
+        this.currentState,
+        this.customSounds,
+        true,
+        false,
+        this.simplePadConfig.sourceId,
+      );
+    }
 
     const now = this.liveCtx.currentTime;
     const fadeIn = Math.max(0.2, Math.min(12, this.currentState.master.fadeInSec));
@@ -1740,6 +1943,10 @@ export class AmbientAudioEngine {
     this.playStartTime = now + 0.05;
     this.nextBarIndex = 0;
     this.lastReportedStudioChord = -1;
+
+    // Reset Simple Pads sustain clock
+    this.simplePadNextSustainTime = now + 0.04;
+    this.simplePadPrevNotes = undefined;
 
     // Reset Live mode beat clock cleanly so Compás always starts at 1, Beat 1
     this.liveNextBarTime = now + 0.05;
@@ -1767,16 +1974,23 @@ export class AmbientAudioEngine {
   }
 
   /**
-   * Smooth Stop: never cuts audio abruptly. Stops scheduling new notes, ramps Master Gain
-   * smoothly down to 0.0001 over `fadeSec` (default configurable 2.5s; 0.3s on emergency
-   * double-click / Esc) letting Reverb & Delay tails breathe naturally before teardown.
+   * Organic Stop (Ultra-Smooth Stop):
+   * 1. Immediately stops scheduling new notes.
+   * 2. Releases active voices with an extended natural release (no oscillator cuts).
+   * 3. Simultaneously sweeps the Master Low-Pass Filter gently downward and fades the Dry Bus
+   *    with a slow exponential curve (4s-6s, configurable).
+   * 4. Lets wet Reverb & Delay tails breathe and decay naturally to silence before teardown.
+   * Double-clicking Stop or pressing [Esc] triggers an emergency 0.4s stop.
    */
   public stopLive(overrideFadeSec?: number): void {
     if (!this.isPlaying && !this.isStopping) return;
 
-    const fadeSec = Math.max(
-      0.15,
-      Math.min(6, overrideFadeSec ?? this.currentState.master.smoothStopSec ?? 2.5),
+    const requestedFade = overrideFadeSec ?? this.currentState.master.smoothStopSec ?? 4.5;
+    const isEmergency = overrideFadeSec !== undefined && overrideFadeSec <= 0.55;
+    const plan = computeOrganicStopPlan(
+      requestedFade,
+      this.currentState.reverb.decayTime,
+      isEmergency,
     );
 
     if (this.schedulerTimer !== null) {
@@ -1799,22 +2013,88 @@ export class AmbientAudioEngine {
 
     if (this.liveCtx && this.graph) {
       const now = this.liveCtx.currentTime;
-      const currentVal = Math.max(0.0002, this.graph.masterGain.gain.value);
+
+      // Step 2: Gently release active voice envelopes with extended natural release
+      const voiceReleaseWindow = plan.isEmergency
+        ? Math.max(0.14, plan.dryFadeSec * 0.85)
+        : Math.max(2.2, plan.dryFadeSec * 0.85);
+      for (const entry of this.graph.activeVoiceEnvelopes) {
+        if (entry.endTime > now) {
+          const curVal = Math.max(0.0002, entry.gain.gain.value);
+          const relDur = plan.isEmergency
+            ? voiceReleaseWindow
+            : Math.min(plan.dryFadeSec, Math.max(voiceReleaseWindow, entry.releaseSec * 1.25));
+          try {
+            entry.gain.gain.cancelScheduledValues(now);
+            entry.gain.gain.setValueAtTime(curVal, now);
+            entry.gain.gain.exponentialRampToValueAtTime(0.0001, now + relDur);
+          } catch {
+            try {
+              entry.gain.gain.linearRampToValueAtTime(0.0001, now + relDur);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+
+      // Step 3A: Progressive smooth downward sweep on Master Low-Pass Filter
+      const curLpf = Math.max(260, Math.min(20000, this.graph.masterLpf.frequency.value));
+      try {
+        this.graph.masterLpf.frequency.cancelScheduledValues(now);
+        this.graph.masterLpf.frequency.setValueAtTime(curLpf, now);
+        this.graph.masterLpf.frequency.exponentialRampToValueAtTime(
+          plan.targetLpfHz,
+          now + plan.lpfSweepSec,
+        );
+      } catch {
+        this.graph.masterLpf.frequency.linearRampToValueAtTime(
+          plan.targetLpfHz,
+          now + plan.lpfSweepSec,
+        );
+      }
+
+      // Step 3B: Slow exponential attenuation on Dry Bus (4s-6s) so wet Reverb/Delay tails breathe naturally
+      const curDry = Math.max(0.0002, this.graph.dryBus.gain.value);
+      try {
+        this.graph.dryBus.gain.cancelScheduledValues(now);
+        this.graph.dryBus.gain.setValueAtTime(curDry, now);
+        this.graph.dryBus.gain.exponentialRampToValueAtTime(0.0001, now + plan.dryFadeSec);
+      } catch {
+        this.graph.dryBus.gain.linearRampToValueAtTime(0.0001, now + plan.dryFadeSec);
+      }
+
+      // Step 4: Let wet Reverb & Delay tails finish naturally, then apply a gentle final master floor fade
+      const curMaster = Math.max(0.0002, this.graph.masterGain.gain.value);
       try {
         this.graph.masterGain.gain.cancelScheduledValues(now);
-        this.graph.masterGain.gain.setValueAtTime(currentVal, now);
-        this.graph.masterGain.gain.exponentialRampToValueAtTime(0.0001, now + fadeSec);
+        this.graph.masterGain.gain.setValueAtTime(curMaster, now);
+        if (plan.isEmergency) {
+          this.graph.masterGain.gain.exponentialRampToValueAtTime(0.0001, now + plan.dryFadeSec);
+        } else {
+          // Hold wet path open while dry fades, then finish wet tail smoothly to absolute silence
+          const tailStart = now + plan.dryFadeSec * 0.72;
+          this.graph.masterGain.gain.setValueAtTime(curMaster, tailStart);
+          this.graph.masterGain.gain.exponentialRampToValueAtTime(
+            0.0001,
+            now + plan.totalTeardownSec - 0.05,
+          );
+        }
       } catch {
-        this.graph.masterGain.gain.linearRampToValueAtTime(0.0001, now + fadeSec);
+        this.graph.masterGain.gain.linearRampToValueAtTime(
+          0.0001,
+          now + plan.totalTeardownSec - 0.05,
+        );
       }
 
       const oldGraph = this.graph;
-      const teardownDelayMs = Math.round(fadeSec * 1000) + 120;
+      const teardownDelayMs = Math.round(plan.totalTeardownSec * 1000) + 120;
 
       this.stopTeardownTimer = window.setTimeout(() => {
         this.stopTeardownTimer = null;
         const nodesToStop = Array.from(this.activeNodes);
         this.activeNodes.clear();
+        oldGraph.activeVoiceEnvelopes.clear();
 
         for (const node of nodesToStop) {
           try {
@@ -1890,6 +2170,7 @@ export class AmbientAudioEngine {
       this.customSounds,
       false,
       this.isStopping,
+      this.liveConfig.mode === 'simple_pads' ? this.simplePadConfig.sourceId : null,
     );
 
     const nextSig = `${nextState.reverb.decayTime.toFixed(1)}_${Math.round(nextState.reverb.tone / 100)}`;
@@ -1945,14 +2226,29 @@ export class AmbientAudioEngine {
     const prev = this.liveConfig;
     this.liveConfig = { ...prev, ...patch };
 
-    // If switching into Live mode while already playing, align beat clock cleanly to now
-    if (patch.mode === 'live' && prev.mode !== 'live' && this.isPlaying && this.liveCtx) {
-      this.liveNextBarTime = this.liveCtx.currentTime + 0.05;
-      this.liveScheduledBars = [];
-      this.liveBeatInChord = 0;
-      this.liveGlobalBeatInBar = 0;
-      this.liveLastScheduledChordIdx = -1;
-      this.liveLastScheduledSectionIdx = -1;
+    // Handle transitions between Studio / Live / Simple Pads smoothly while playing
+    if (patch.mode && patch.mode !== prev.mode && this.isPlaying && this.liveCtx && this.graph) {
+      const now = this.liveCtx.currentTime;
+      AmbientAudioEngine.applyStateToGraph(
+        this.graph,
+        this.currentState,
+        this.customSounds,
+        false,
+        this.isStopping,
+        patch.mode === 'simple_pads' ? this.simplePadConfig.sourceId : null,
+      );
+
+      if (patch.mode === 'live') {
+        this.liveNextBarTime = now + 0.05;
+        this.liveScheduledBars = [];
+        this.liveBeatInChord = 0;
+        this.liveGlobalBeatInBar = 0;
+        this.liveLastScheduledChordIdx = -1;
+        this.liveLastScheduledSectionIdx = -1;
+      } else if (patch.mode === 'simple_pads') {
+        this.simplePadNextSustainTime = now + 0.04;
+        this.crossfadeSimplePadNow();
+      }
     }
 
     if (patch.song && patch.song !== prev.song) {
@@ -2033,6 +2329,143 @@ export class AmbientAudioEngine {
         this.triggerBaseDroneBar(this.liveCtx!.currentTime + 0.03, 5.2, this.liveActiveBaseQuality);
       }
     }
+  }
+
+  /**
+   * Configures "Pads Simples" (minimalist single-pad stage mode).
+   * Switching source, Major/Minor key, or alteration triggers an immediate ultra-smooth
+   * voice-led crossfade in mid-register without clicks or gaps.
+   */
+  public updateSimplePadConfig(patch: Partial<SimplePadConfig>): void {
+    const prev = this.simplePadConfig;
+    this.simplePadConfig = { ...prev, ...patch };
+    const changed =
+      prev.sourceId !== this.simplePadConfig.sourceId ||
+      prev.rootNote !== this.simplePadConfig.rootNote ||
+      prev.isMinor !== this.simplePadConfig.isMinor ||
+      prev.alteration !== this.simplePadConfig.alteration;
+
+    if (!changed) return;
+
+    if (this.graph && this.isPlaying && this.liveConfig.mode === 'simple_pads') {
+      if (prev.sourceId !== this.simplePadConfig.sourceId) {
+        AmbientAudioEngine.applyStateToGraph(
+          this.graph,
+          this.currentState,
+          this.customSounds,
+          false,
+          this.isStopping,
+          this.simplePadConfig.sourceId,
+        );
+      }
+      if (!this.isStopping) {
+        this.crossfadeSimplePadNow();
+      }
+    }
+  }
+
+  private crossfadeSimplePadNow(): void {
+    if (!this.liveCtx || !this.graph || this.isStopping) return;
+    const now = this.liveCtx.currentTime;
+
+    // Gracefully crossfade out previous Simple Pad voices over ~2.2s
+    for (const entry of this.graph.activeVoiceEnvelopes) {
+      if (entry.isSimplePad && entry.endTime > now) {
+        const curVal = Math.max(0.0002, entry.gain.gain.value);
+        try {
+          entry.gain.gain.cancelScheduledValues(now);
+          entry.gain.gain.setValueAtTime(curVal, now);
+          entry.gain.gain.exponentialRampToValueAtTime(0.0001, now + 2.2);
+          entry.endTime = now + 2.2;
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    const startAt = now + 0.03;
+    this.triggerSimplePadCycle(startAt, 7.6, 1.35, 3.4);
+    this.simplePadNextSustainTime = startAt + 4.8;
+  }
+
+  private scheduleSimplePadsLookahead(): void {
+    if (!this.liveCtx || !this.graph) return;
+    const now = this.liveCtx.currentTime;
+    if (this.simplePadNextSustainTime < now + 0.6) {
+      const startAt = Math.max(now + 0.03, this.simplePadNextSustainTime);
+      this.triggerSimplePadCycle(startAt, 7.8, 2.0, 3.8);
+      this.simplePadNextSustainTime = startAt + 4.8;
+    }
+  }
+
+  private triggerSimplePadCycle(
+    start: number,
+    duration: number,
+    attackSec: number,
+    releaseSec: number,
+  ): void {
+    if (!this.graph) return;
+    const voicing = buildSimplePadVoicing(
+      this.simplePadConfig.rootNote,
+      this.simplePadConfig.isMinor,
+      this.simplePadConfig.alteration,
+      this.simplePadPrevNotes,
+    );
+    this.simplePadPrevNotes = voicing.upperNotes;
+    const allNotes = [voicing.bassMidi, ...voicing.upperNotes];
+
+    const track = (node: AudioScheduledSourceNode) => {
+      this.activeNodes.add(node);
+      node.onended = () => this.activeNodes.delete(node);
+    };
+
+    const sourceId = this.simplePadConfig.sourceId;
+    if (sourceId.startsWith('custom:')) {
+      const customId = sourceId.slice('custom:'.length);
+      const patch = this.customSounds.find((p) => p.id === customId);
+      if (patch) {
+        AmbientAudioEngine.triggerCustomVoice(
+          this.graph,
+          patch,
+          allNotes,
+          start,
+          duration,
+          0.74,
+          track,
+          {
+            overrideAttackSec: attackSec,
+            overrideReleaseSec: releaseSec,
+            isSimplePad: true,
+          },
+        );
+        return;
+      }
+    }
+
+    const worldId = (sourceId.startsWith('world:') ? sourceId.slice('world:'.length) : 'puerto_nubes') as WorldId;
+    const ch = this.currentState.channels[worldId] ?? this.currentState.channels.puerto_nubes;
+    const effectiveWorldId = this.currentState.channels[worldId] ? worldId : 'puerto_nubes';
+
+    AmbientAudioEngine.triggerWorldVoice(
+      this.graph,
+      {
+        worldId: effectiveWorldId,
+        time: start,
+        duration,
+        midi: voicing.bassMidi,
+        extraNotes: voicing.upperNotes,
+        velocity: 0.72,
+        chordIndex: 0,
+        isAccent: true,
+      },
+      ch,
+      track,
+      {
+        overrideAttackSec: attackSec,
+        overrideReleaseSec: releaseSec,
+        isSimplePad: true,
+      },
+    );
   }
 
   /**
@@ -2209,6 +2642,8 @@ export class AmbientAudioEngine {
 
     if (this.liveConfig.mode === 'live') {
       this.scheduleLivePerformanceLookahead();
+    } else if (this.liveConfig.mode === 'simple_pads') {
+      this.scheduleSimplePadsLookahead();
     } else {
       this.scheduleStudioLookahead();
     }
@@ -2222,16 +2657,38 @@ export class AmbientAudioEngine {
     const elapsed = Math.max(0, now - this.playStartTime);
 
     const currentBar = Math.floor(elapsed / barDur);
-    const barsPerChord = this.currentState.harmony.barsPerChord;
     const steps = getActiveChordSteps(this.currentState.harmony);
-    const chordIdx = Math.floor(currentBar / barsPerChord) % steps.length;
+    const curMapping = resolveBarToProgressionStep(this.currentState.harmony, currentBar);
+    const chordIdx = curMapping.stepIndex;
     const activeStep = steps[chordIdx];
+    const tensionNow = evaluateTensionAtBar(
+      this.currentState.harmony.tension,
+      currentBar,
+      this.currentState.harmony.seed,
+      this.currentState.harmony.randomBars,
+    );
+    const effectiveStep =
+      tensionNow.active && tensionNow.forceTonicChord ? { ...activeStep, degree: 0 } : activeStep;
+
     const voicing = buildChordVoicing(
       this.currentState.harmony.rootNote,
       this.currentState.harmony.scale,
-      activeStep,
+      effectiveStep,
       3,
     );
+
+    // Smooth live Tension automation on Master LPF & Reverb Return when Tension Structure is enabled
+    if (tensionNow.active && !this.isStopping) {
+      const baseLpf = Math.max(200, Math.min(20000, this.currentState.master.lowPassHz ?? 18000));
+      const modulatedLpf = Math.max(480, Math.min(baseLpf, 480 + (baseLpf - 480) * tensionNow.filterFactor));
+      this.graph.masterLpf.frequency.setTargetAtTime(modulatedLpf, now, 0.45);
+      const baseRev = this.currentState.reverb.mix * 0.72;
+      this.graph.reverbReturn.gain.setTargetAtTime(
+        Math.min(0.95, baseRev * (1 + tensionNow.reverbBoost)),
+        now,
+        0.5,
+      );
+    }
 
     if (this.lastReportedStudioChord !== -1 && chordIdx !== this.lastReportedStudioChord) {
       this.callbacks.onChordBoundary?.(
@@ -2240,7 +2697,7 @@ export class AmbientAudioEngine {
         steps.length,
         false,
         {
-          prevChordBeats: barsPerChord * 4,
+          prevChordBeats: curMapping.barsLength * 4,
           prevSectionIndex: 0,
           nextSectionIndex: 0,
         },
@@ -2255,6 +2712,9 @@ export class AmbientAudioEngine {
       symbol: voicing.symbol,
       roman: voicing.roman,
       elapsedSec: elapsed,
+      currentChordBars: curMapping.barsLength,
+      tensionLabel: tensionNow.active ? tensionNow.label : undefined,
+      tensionIntensity: tensionNow.active ? tensionNow.energy : undefined,
     });
 
     const lookaheadSec = Math.max(0.35, barDur * 0.35);
@@ -2269,6 +2729,13 @@ export class AmbientAudioEngine {
 
     while (this.playStartTime + this.nextBarIndex * barDur < now + lookaheadSec) {
       const barStartTime = this.playStartTime + this.nextBarIndex * barDur;
+      const barMapping = resolveBarToProgressionStep(this.currentState.harmony, this.nextBarIndex);
+      const barTension = evaluateTensionAtBar(
+        this.currentState.harmony.tension,
+        this.nextBarIndex,
+        this.currentState.harmony.seed,
+        this.currentState.harmony.randomBars,
+      );
       const timeline = planTimelineEvents(
         barStartTime,
         barDur,
@@ -2286,7 +2753,7 @@ export class AmbientAudioEngine {
                   blend,
                   ch.adsr.attack,
                   ch.adsr.release,
-                  barsPerChord * 4,
+                  barMapping.barsLength * 4,
                   ev.duration,
                 )
               : null;
@@ -2316,42 +2783,47 @@ export class AmbientAudioEngine {
       }
 
       // Trigger custom sound patches & optional harmonic chord blend bridge in Studio mode
-      const barChordIdx = Math.floor(this.nextBarIndex / barsPerChord) % steps.length;
-      const barVoicing = buildChordVoicing(
-        this.currentState.harmony.rootNote,
-        this.currentState.harmony.scale,
-        steps[barChordIdx],
-        3,
-      );
-      if (blend.enabled && blend.blendPercent > 0 && this.nextBarIndex > 0 && this.nextBarIndex % barsPerChord === 0) {
-        const prevChordIdx = (barChordIdx - 1 + steps.length) % steps.length;
-        const prevVoicing = buildChordVoicing(
+      if (!barTension.suppressNewNotes) {
+        const barStep =
+          barTension.active && barTension.forceTonicChord
+            ? { ...steps[barMapping.stepIndex], degree: 0 }
+            : steps[barMapping.stepIndex];
+        const barVoicing = buildChordVoicing(
           this.currentState.harmony.rootNote,
           this.currentState.harmony.scale,
-          steps[prevChordIdx],
+          barStep,
           3,
         );
-        AmbientAudioEngine.triggerHarmonicBlendBridge(
-          this.graph,
-          this.currentState,
-          prevVoicing.midiNotes,
-          barVoicing.midiNotes,
-          blend,
+        if (blend.enabled && blend.blendPercent > 0 && this.nextBarIndex > 0 && barMapping.isChordDownbeat) {
+          const prevMapping = resolveBarToProgressionStep(this.currentState.harmony, this.nextBarIndex - 1);
+          const prevVoicing = buildChordVoicing(
+            this.currentState.harmony.rootNote,
+            this.currentState.harmony.scale,
+            steps[prevMapping.stepIndex],
+            3,
+          );
+          AmbientAudioEngine.triggerHarmonicBlendBridge(
+            this.graph,
+            this.currentState,
+            prevVoicing.midiNotes,
+            barVoicing.midiNotes,
+            blend,
+            barStartTime,
+            (node) => {
+              this.activeNodes.add(node);
+              node.onended = () => this.activeNodes.delete(node);
+            },
+          );
+        }
+        this.scheduleCustomPatchesForBar(
           barStartTime,
-          (node) => {
-            this.activeNodes.add(node);
-            node.onended = () => this.activeNodes.delete(node);
-          },
+          barDur,
+          barDur * barMapping.barsLength,
+          barVoicing.midiNotes,
+          barMapping.isChordDownbeat,
+          barMapping.barsLength * 4,
         );
       }
-      this.scheduleCustomPatchesForBar(
-        barStartTime,
-        barDur,
-        barDur * barsPerChord,
-        barVoicing.midiNotes,
-        this.nextBarIndex % barsPerChord === 0,
-        4,
-      );
 
       this.nextBarIndex += 1;
     }
