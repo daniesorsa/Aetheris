@@ -2,6 +2,7 @@ import {
   buildBaseDroneVoicing,
   EXAMPLE_LIVE_SONG,
   getBeatsPerBar,
+  getSectionDefaultBeats,
   parseAmericanChord,
   voiceLeadChord,
 } from './chordsParser';
@@ -86,8 +87,25 @@ export interface ScheduledLiveBar {
   endTime: number;
   sectionIndex: number;
   chordIndex: number;
+  /** Zero-based bar index within this chord (kept for backward compatibility) */
   barInChord: number;
   barsPerChord: number;
+  /** Beat offset inside this chord at start of this scheduled segment (0-based) */
+  beatOffsetInChord?: number;
+  /** Duration of this scheduled segment in beats */
+  segmentBeats?: number;
+  /** Total beats of this sounding chord */
+  chordBeats?: number;
+  /** Default beats of the current section (barsPerChord * beatsPerBar) */
+  sectionDefaultBeats?: number;
+  /** Beats of the upcoming chord */
+  nextChordBeats?: number;
+  /** Default beats of the upcoming chord's section */
+  nextSectionDefaultBeats?: number;
+  /** Global beat position within the bar at start of this segment (0-based) */
+  globalBeatInBar?: number;
+  /** Beats per bar from song timeSignature */
+  beatsPerBar?: number;
   totalChordsInSection: number;
   currentChordSymbol: string;
   nextChordSymbol: string;
@@ -100,13 +118,101 @@ export interface ScheduledLiveBar {
     nextChordIdx: number;
     prevTotalChords: number;
     sectionChanged: boolean;
+    prevChordBeats?: number;
+    prevSectionIndex?: number;
+    nextSectionIndex?: number;
   };
   boundaryEmitted: boolean;
 }
 
 /**
- * Pure selector returning the currently audible bar for timestamp `now`.
- * Keeps UI telemetry strictly locked to the sounding bar (Compás 1 -> 2 -> ...),
+ * Pure adaptive attack calculator for Live Worship pads.
+ * When a chord is short (beats <= 2), temporarily caps attack to <= 30% of the chord's
+ * real duration in seconds (at current BPM) so the chord speaks clearly before the next
+ * change, without mutating the user's stored ADSR Attack setting.
+ */
+export function computeAdaptiveAttackSec(
+  userAttackSec: number,
+  chordBeats: number,
+  chordDurSec: number,
+): number {
+  const safeUser = Math.max(0.005, Math.min(6, userAttackSec));
+  if (chordBeats <= 2) {
+    const shortCap = Math.max(0.012, chordDurSec * 0.3);
+    return Math.min(safeUser, shortCap);
+  }
+  return Math.min(safeUser, Math.max(0.008, chordDurSec * 0.65));
+}
+
+/**
+ * Pure adaptive release calculator so short passing chords (beats <= 2) stay defined
+ * while global Reverb & Delay buses naturally carry the ambient tail.
+ */
+export function computeAdaptiveReleaseSec(
+  userReleaseSec: number,
+  chordBeats: number,
+  chordDurSec: number,
+): number {
+  const safeUser = Math.max(0.06, Math.min(10, userReleaseSec));
+  if (chordBeats <= 2) {
+    const shortReleaseCap = Math.max(0.28, chordDurSec * 0.9);
+    return Math.min(safeUser, shortReleaseCap);
+  }
+  return safeUser;
+}
+
+/**
+ * Pure pulse-indicator calculator: maps a chord's duration in beats and elapsed beat offset
+ * to the exact pulse cells displayed on stage (`1-2` for 2-beat chord, `1-2-3-4` for 4-beat, etc.).
+ */
+export function computeDisplayBeatMetrics(
+  chordBeats: number,
+  beatsPerBar: number,
+  elapsedBeatsInChord: number,
+): {
+  displayBeatCount: number;
+  displayBeatIndex: number;
+  beatInChord: number;
+  chordProgress: number;
+} {
+  const safeChordBeats = Math.max(0.25, chordBeats);
+  const safeBeatsPerBar = Math.max(2, beatsPerBar);
+  const clampedElapsed = Math.max(0, Math.min(safeChordBeats - 0.0001, elapsedBeatsInChord));
+  const chordProgress = Math.max(0, Math.min(0.999, clampedElapsed / safeChordBeats));
+  const beatInChord = Math.min(Math.max(1, Math.ceil(safeChordBeats)), Math.floor(clampedElapsed) + 1);
+
+  if (safeChordBeats <= safeBeatsPerBar) {
+    const count = Math.max(1, Math.ceil(safeChordBeats));
+    return {
+      displayBeatCount: count,
+      displayBeatIndex: Math.min(count, Math.floor(clampedElapsed) + 1),
+      beatInChord,
+      chordProgress,
+    };
+  }
+
+  const isExactMultiBar = Math.abs(safeChordBeats % safeBeatsPerBar) < 0.001;
+  if (!isExactMultiBar && safeChordBeats <= 8) {
+    const count = Math.ceil(safeChordBeats);
+    return {
+      displayBeatCount: count,
+      displayBeatIndex: Math.min(count, Math.floor(clampedElapsed) + 1),
+      beatInChord,
+      chordProgress,
+    };
+  }
+
+  return {
+    displayBeatCount: safeBeatsPerBar,
+    displayBeatIndex: Math.min(safeBeatsPerBar, Math.floor(clampedElapsed % safeBeatsPerBar) + 1),
+    beatInChord,
+    chordProgress,
+  };
+}
+
+/**
+ * Pure selector returning the currently audible bar/segment for timestamp `now`.
+ * Keeps UI telemetry strictly locked to the sounding segment (Compás 1 -> 2 -> ...),
  * never jumping ahead to the lookahead scheduling cursor.
  */
 export function selectActiveScheduledBar(
@@ -146,6 +252,22 @@ export interface LiveStageTelemetry {
   beatsPerBar: number;
   barInChord: number;
   barsPerChord: number;
+  /** Exact sounding chord duration in beats */
+  chordBeats: number;
+  /** Default beats of the sounding chord's section (barsPerChord * beatsPerBar) */
+  sectionDefaultBeats: number;
+  /** 1-based current beat inside the sounding chord */
+  beatInChord: number;
+  /** Number of pulse cells to show for the sounding chord (e.g. 2 for 2t, 4 for 4t) */
+  displayBeatCount: number;
+  /** 1-based active pulse cell inside displayBeatCount */
+  displayBeatIndex: number;
+  /** Continuous 0..1 progress across the sounding chord */
+  chordProgress: number;
+  /** Upcoming chord duration in beats */
+  nextChordBeats: number;
+  /** Upcoming chord's section default duration in beats */
+  nextSectionDefaultBeats: number;
   beatProgress: number;
   baseActive: boolean;
   baseQuality: BaseQuality;
@@ -161,6 +283,12 @@ export interface LivePerformanceConfig {
   baseAutoCycle: boolean;
 }
 
+export interface ChordBoundaryMeta {
+  prevChordBeats: number;
+  prevSectionIndex: number;
+  nextSectionIndex: number;
+}
+
 export interface AmbientEngineCallbacks {
   onChordChange?: (status: LiveChordStatus) => void;
   onPlayStateChange?: (isPlaying: boolean) => void;
@@ -171,6 +299,7 @@ export interface AmbientEngineCallbacks {
     nextChordIndex: number,
     totalChords: number,
     sectionChanged: boolean,
+    meta?: ChordBoundaryMeta,
   ) => void;
 }
 
@@ -210,7 +339,8 @@ export class AmbientAudioEngine {
   private liveSectionIndex = 0;
   private liveQueuedSectionIndex: number | null = null;
   private liveChordIndex = 0;
-  private liveBarInChord = 0;
+  private liveBeatInChord = 0;
+  private liveGlobalBeatInBar = 0;
   private liveNextBarTime = 0;
   private livePrevUpperNotes: number[] | undefined = undefined;
   private liveBaseBarCounter = 0;
@@ -219,6 +349,7 @@ export class AmbientAudioEngine {
   private liveLastScheduledChordIdx = -1;
   private liveLastScheduledSectionIdx = -1;
   private liveLastScheduledTotalChords = 1;
+  private liveLastScheduledChordBeats = 4;
 
   // Live MediaRecorder state
   private mediaRecorder: MediaRecorder | null = null;
@@ -723,6 +854,7 @@ export class AmbientAudioEngine {
     duration: number,
     velocity = 0.72,
     trackActiveNode?: (node: AudioScheduledSourceNode) => void,
+    envelopeCaps?: { maxAttackSec?: number; maxReleaseSec?: number },
   ): void {
     const strip = graph.customChannels.get(patch.id);
     if (!strip || midiNotes.length === 0) return;
@@ -736,9 +868,17 @@ export class AmbientAudioEngine {
     const a = Math.max(0.005, Math.min(6, adsr.attack));
     const d = Math.max(0.03, Math.min(6, adsr.decay));
     const s = Math.max(0.001, Math.min(1, adsr.sustain));
-    const r = Math.max(0.06, Math.min(10, adsr.release));
+    const rawR = Math.max(0.06, Math.min(10, adsr.release));
+    const r =
+      envelopeCaps?.maxReleaseSec !== undefined
+        ? Math.min(rawR, Math.max(0.06, envelopeCaps.maxReleaseSec))
+        : rawR;
 
-    const effectiveAttack = Math.min(a, Math.max(0.008, duration * 0.65));
+    const uncappedAttack = Math.min(a, Math.max(0.008, duration * 0.65));
+    const effectiveAttack =
+      envelopeCaps?.maxAttackSec !== undefined
+        ? Math.min(uncappedAttack, Math.max(0.008, envelopeCaps.maxAttackSec))
+        : uncappedAttack;
     const attackEnd = start + effectiveAttack;
     const decayEnd = Math.min(start + duration, attackEnd + d);
     const releaseStart = Math.max(attackEnd + 0.01, start + duration);
@@ -829,6 +969,7 @@ export class AmbientAudioEngine {
     event: PlannedNoteEvent,
     channelState: WorldChannelState,
     trackActiveNode?: (node: AudioScheduledSourceNode) => void,
+    envelopeCaps?: { maxAttackSec?: number; maxReleaseSec?: number },
   ): void {
     const { ctx } = graph;
     const targetInput = graph.channels[event.worldId].input;
@@ -855,9 +996,17 @@ export class AmbientAudioEngine {
       const a = Math.max(0.005, Math.min(6, customAttack ?? adsr.attack));
       const d = Math.max(0.03, Math.min(6, adsr.decay));
       const s = Math.max(0.001, Math.min(1, adsr.sustain));
-      const r = Math.max(0.06, Math.min(10, customRelease ?? adsr.release));
+      const rawR = Math.max(0.06, Math.min(10, customRelease ?? adsr.release));
+      const r =
+        envelopeCaps?.maxReleaseSec !== undefined
+          ? Math.min(rawR, Math.max(0.06, envelopeCaps.maxReleaseSec))
+          : rawR;
 
-      const effectiveAttack = Math.min(a, Math.max(0.008, dur * 0.65));
+      const uncappedAttack = Math.min(a, Math.max(0.008, dur * 0.65));
+      const effectiveAttack =
+        envelopeCaps?.maxAttackSec !== undefined
+          ? Math.min(uncappedAttack, Math.max(0.008, envelopeCaps.maxAttackSec))
+          : uncappedAttack;
       const attackEnd = start + effectiveAttack;
       const decayEnd = Math.min(start + dur, attackEnd + d);
       const releaseStart = Math.max(attackEnd + 0.01, start + dur);
@@ -1425,10 +1574,11 @@ export class AmbientAudioEngine {
     this.nextBarIndex = 0;
     this.lastReportedStudioChord = -1;
 
-    // Reset Live mode bar clock cleanly so Compás always starts at 1, Beat 1
+    // Reset Live mode beat clock cleanly so Compás always starts at 1, Beat 1
     this.liveNextBarTime = now + 0.05;
     this.liveChordIndex = 0;
-    this.liveBarInChord = 0;
+    this.liveBeatInChord = 0;
+    this.liveGlobalBeatInBar = 0;
     this.livePrevUpperNotes = undefined;
     this.liveBaseBarCounter = 0;
     this.liveActiveBaseQuality = this.liveConfig.baseQuality;
@@ -1436,6 +1586,7 @@ export class AmbientAudioEngine {
     this.liveLastScheduledChordIdx = -1;
     this.liveLastScheduledSectionIdx = -1;
     this.liveLastScheduledTotalChords = 1;
+    this.liveLastScheduledChordBeats = 4;
 
     this.isPlaying = true;
     this.isStopping = false;
@@ -1528,9 +1679,11 @@ export class AmbientAudioEngine {
         this.isStopping = false;
         this.liveScheduledBars = [];
         this.liveChordIndex = 0;
-        this.liveBarInChord = 0;
+        this.liveBeatInChord = 0;
+        this.liveGlobalBeatInBar = 0;
         this.liveLastScheduledChordIdx = -1;
         this.liveLastScheduledSectionIdx = -1;
+        this.liveLastScheduledChordBeats = 4;
         this.callbacks.onStoppingChange?.(false);
         this.callbacks.onPlayStateChange?.(false);
         this.emitLiveTelemetrySnapshot();
@@ -1544,7 +1697,8 @@ export class AmbientAudioEngine {
       this.isStopping = false;
       this.liveScheduledBars = [];
       this.liveChordIndex = 0;
-      this.liveBarInChord = 0;
+      this.liveBeatInChord = 0;
+      this.liveGlobalBeatInBar = 0;
       this.callbacks.onStoppingChange?.(false);
       this.callbacks.onPlayStateChange?.(false);
       this.emitLiveTelemetrySnapshot();
@@ -1598,18 +1752,18 @@ export class AmbientAudioEngine {
       const barFraction = (elapsed % oldBarDur) / oldBarDur;
       this.playStartTime = now - (this.nextBarIndex - 1 + barFraction) * newBarDur;
 
-      // Also adjust Live bar endTime smoothly so beats keep current phase at new BPM
+      // Also adjust active Live beat segment smoothly so phase stays locked at the new BPM
       const activeBar = selectActiveScheduledBar(this.liveScheduledBars, now);
       if (activeBar && activeBar.endTime > now) {
-        const oldDur = Math.max(0.2, activeBar.endTime - activeBar.startTime);
-        const beatsPerBar = getBeatsPerBar(this.liveConfig.song.timeSignature);
-        const newLiveBarDur = (60 / Math.max(40, Math.min(160, nextState.harmony.bpm))) * beatsPerBar;
+        const oldDur = Math.max(0.08, activeBar.endTime - activeBar.startTime);
+        const segBeats = activeBar.segmentBeats ?? getBeatsPerBar(this.liveConfig.song.timeSignature);
+        const newSegDur = (60 / Math.max(40, Math.min(160, nextState.harmony.bpm))) * segBeats;
         const frac = Math.max(0, Math.min(0.99, (now - activeBar.startTime) / oldDur));
-        const newStart = now - frac * newLiveBarDur;
+        const newStart = now - frac * newSegDur;
         activeBar.startTime = newStart;
-        activeBar.endTime = newStart + newLiveBarDur;
+        activeBar.endTime = newStart + newSegDur;
         this.liveNextBarTime = activeBar.endTime;
-        // Trim any future lookahead bars so they re-schedule at the new BPM
+        // Trim any future lookahead segments so they re-schedule at the new BPM
         this.liveScheduledBars = this.liveScheduledBars.filter((b) => b === activeBar);
       }
     }
@@ -1624,11 +1778,12 @@ export class AmbientAudioEngine {
     const prev = this.liveConfig;
     this.liveConfig = { ...prev, ...patch };
 
-    // If switching into Live mode while already playing, align bar clock cleanly to now
+    // If switching into Live mode while already playing, align beat clock cleanly to now
     if (patch.mode === 'live' && prev.mode !== 'live' && this.isPlaying && this.liveCtx) {
       this.liveNextBarTime = this.liveCtx.currentTime + 0.05;
       this.liveScheduledBars = [];
-      this.liveBarInChord = 0;
+      this.liveBeatInChord = 0;
+      this.liveGlobalBeatInBar = 0;
       this.liveLastScheduledChordIdx = -1;
       this.liveLastScheduledSectionIdx = -1;
     }
@@ -1636,28 +1791,47 @@ export class AmbientAudioEngine {
     if (patch.song && patch.song !== prev.song) {
       const sameStructure =
         patch.song.title === prev.song.title &&
+        patch.song.timeSignature === prev.song.timeSignature &&
         patch.song.sections.length === prev.song.sections.length &&
-        patch.song.sections.every(
-          (sec, idx) => sec.chords.length === prev.song.sections[idx]?.chords.length,
-        );
+        patch.song.sections.every((sec, idx) => {
+          const prevSec = prev.song.sections[idx];
+          if (!prevSec || sec.chords.length !== prevSec.chords.length) return false;
+          return sec.chords.every(
+            (c, cIdx) => Math.abs(c.beats - (prevSec.chords[cIdx]?.beats ?? -1)) < 0.001,
+          );
+        });
 
       if (!sameStructure) {
         this.liveSectionIndex = 0;
         this.liveQueuedSectionIndex = null;
         this.liveChordIndex = 0;
-        this.liveBarInChord = 0;
+        this.liveBeatInChord = 0;
+        this.liveGlobalBeatInBar = 0;
         this.livePrevUpperNotes = undefined;
         this.liveScheduledBars = [];
         this.liveLastScheduledChordIdx = -1;
         this.liveLastScheduledSectionIdx = -1;
+        if (this.isPlaying && this.liveCtx) {
+          this.liveNextBarTime = this.liveCtx.currentTime + 0.04;
+        }
       } else {
-        // Live key transposition: refresh symbols on active scheduled bar in-place
+        // Live key transposition: refresh chord symbols on active scheduled segments in-place
         for (const bar of this.liveScheduledBars) {
           const sec = patch.song.sections[bar.sectionIndex];
           if (sec) {
-            bar.currentChordSymbol = sec.chords[bar.chordIndex % sec.chords.length] ?? patch.song.key;
+            const curEntry = sec.chords[bar.chordIndex % sec.chords.length];
+            bar.currentChordSymbol = curEntry?.chord ?? patch.song.key;
             const nextIdx = (bar.chordIndex + 1) % sec.chords.length;
-            bar.nextChordSymbol = sec.chords[nextIdx] ?? bar.currentChordSymbol;
+            let nextEntry = sec.chords[nextIdx];
+            if (
+              !this.liveConfig.loopSection &&
+              bar.chordIndex === sec.chords.length - 1 &&
+              patch.song.sections.length > 1
+            ) {
+              const nextSec = patch.song.sections[(bar.sectionIndex + 1) % patch.song.sections.length];
+              if (nextSec?.chords[0]) nextEntry = nextSec.chords[0];
+            }
+            bar.nextChordSymbol = nextEntry?.chord ?? bar.currentChordSymbol;
           }
           if (bar.isBase) {
             const baseV = buildBaseDroneVoicing(patch.song.key, bar.baseQuality);
@@ -1666,7 +1840,13 @@ export class AmbientAudioEngine {
           }
         }
         // If BASE mode is actively playing while key changes, crossfade immediately into new tonic!
-        if (this.isPlaying && !this.isStopping && this.liveConfig.mode === 'live' && this.liveConfig.baseActive && this.liveCtx) {
+        if (
+          this.isPlaying &&
+          !this.isStopping &&
+          this.liveConfig.mode === 'live' &&
+          this.liveConfig.baseActive &&
+          this.liveCtx
+        ) {
           this.triggerBaseDroneBar(this.liveCtx.currentTime + 0.03, 5.2, this.liveActiveBaseQuality);
         }
       }
@@ -1689,7 +1869,8 @@ export class AmbientAudioEngine {
   }
 
   /**
-   * Queues a jump to another song section; transitions cleanly at the end of the current bar.
+   * Queues a jump to another song section; transitions cleanly at the end of the current
+   * global bar (or end of a split-bar chord finishing a section) so it never enters off-beat.
    */
   public queueLiveSection(sectionIndex: number): void {
     const total = this.liveConfig.song.sections.length;
@@ -1699,7 +1880,8 @@ export class AmbientAudioEngine {
       this.liveSectionIndex = sectionIndex;
       this.liveQueuedSectionIndex = null;
       this.liveChordIndex = 0;
-      this.liveBarInChord = 0;
+      this.liveBeatInChord = 0;
+      this.liveGlobalBeatInBar = 0;
       this.liveScheduledBars = [];
       this.emitLiveTelemetrySnapshot();
       return;
@@ -1715,21 +1897,46 @@ export class AmbientAudioEngine {
     const beatsPerBar = getBeatsPerBar(song.timeSignature);
     const now = this.liveCtx?.currentTime ?? 0;
 
-    // When playing, read strictly from the currently audible scheduled bar (never the lookahead cursor!)
+    // When playing, read strictly from the currently audible scheduled segment (never lookahead!)
     const activeBar = this.isPlaying
       ? selectActiveScheduledBar(this.liveScheduledBars, now)
       : null;
 
     if (activeBar) {
-      const barDur = Math.max(0.2, activeBar.endTime - activeBar.startTime);
-      const elapsedInBar = Math.max(0, now - activeBar.startTime);
-      const beatProgress = Math.max(0, Math.min(0.999, elapsedInBar / barDur));
-      const beatInBar = Math.min(beatsPerBar, Math.floor(beatProgress * beatsPerBar) + 1);
+      const segDur = Math.max(0.08, activeBar.endTime - activeBar.startTime);
+      const segBeats = activeBar.segmentBeats ?? beatsPerBar;
+      const elapsedInSeg = Math.max(0, now - activeBar.startTime);
+      const segFrac = Math.max(0, Math.min(0.999, elapsedInSeg / segDur));
+      const elapsedBeatsInSeg = segFrac * segBeats;
+
+      const globalBeatFloat = (activeBar.globalBeatInBar ?? 0) + elapsedBeatsInSeg;
+      const beatInBar = Math.min(beatsPerBar, Math.floor(globalBeatFloat % beatsPerBar) + 1);
+      const beatProgress = Math.max(0, Math.min(0.999, (globalBeatFloat % beatsPerBar) / beatsPerBar));
+
+      const chordBeats = activeBar.chordBeats ?? activeBar.barsPerChord * beatsPerBar;
+      const sectionDefaultBeats =
+        activeBar.sectionDefaultBeats ?? activeBar.barsPerChord * beatsPerBar;
+      const elapsedBeatsInChord = (activeBar.beatOffsetInChord ?? 0) + elapsedBeatsInSeg;
+      const displayMetrics = computeDisplayBeatMetrics(
+        activeBar.isBase ? beatsPerBar : chordBeats,
+        beatsPerBar,
+        activeBar.isBase ? globalBeatFloat % beatsPerBar : elapsedBeatsInChord,
+      );
+
       const baseVoicing = buildBaseDroneVoicing(song.key, this.liveActiveBaseQuality);
 
       let nextSymbol = activeBar.nextChordSymbol;
+      let nextChordBeats = activeBar.nextChordBeats ?? sectionDefaultBeats;
+      let nextSectionDefaultBeats = activeBar.nextSectionDefaultBeats ?? sectionDefaultBeats;
+
       if (this.liveQueuedSectionIndex !== null && sections[this.liveQueuedSectionIndex]) {
-        nextSymbol = sections[this.liveQueuedSectionIndex].chords[0] ?? nextSymbol;
+        const qSec = sections[this.liveQueuedSectionIndex];
+        const qFirst = qSec.chords[0];
+        if (qFirst) {
+          nextSymbol = qFirst.chord;
+          nextChordBeats = qFirst.beats;
+          nextSectionDefaultBeats = getSectionDefaultBeats(qSec, song.timeSignature);
+        }
       }
 
       return {
@@ -1748,7 +1955,15 @@ export class AmbientAudioEngine {
         beatInBar,
         beatsPerBar,
         barInChord: activeBar.barInChord + 1,
-        barsPerChord: activeBar.barsPerChord,
+        barsPerChord: Math.max(1, Math.ceil(chordBeats / beatsPerBar)),
+        chordBeats,
+        sectionDefaultBeats,
+        beatInChord: displayMetrics.beatInChord,
+        displayBeatCount: displayMetrics.displayBeatCount,
+        displayBeatIndex: displayMetrics.displayBeatIndex,
+        chordProgress: displayMetrics.chordProgress,
+        nextChordBeats,
+        nextSectionDefaultBeats,
         beatProgress,
         baseActive: this.liveConfig.baseActive,
         baseQuality: this.liveActiveBaseQuality,
@@ -1761,16 +1976,31 @@ export class AmbientAudioEngine {
     const section = sections[secIdx] ?? EXAMPLE_LIVE_SONG.sections[0];
     const chords = section.chords;
     const cIdx = Math.min(this.liveChordIndex, Math.max(0, chords.length - 1));
-    const currentSymbol = chords[cIdx] ?? song.key;
+    const sectionDefaultBeats = getSectionDefaultBeats(section, song.timeSignature);
+    const currentEntry = chords[cIdx] ?? { chord: song.key, beats: sectionDefaultBeats };
 
-    let nextSymbol = chords[(cIdx + 1) % chords.length] ?? currentSymbol;
+    let nextEntry = chords[(cIdx + 1) % chords.length] ?? currentEntry;
+    let nextSectionDefaultBeats = sectionDefaultBeats;
+
     if (this.liveQueuedSectionIndex !== null && sections[this.liveQueuedSectionIndex]) {
-      nextSymbol = sections[this.liveQueuedSectionIndex].chords[0] ?? nextSymbol;
-    } else if (!this.liveConfig.loopSection && cIdx === chords.length - 1) {
+      const qSec = sections[this.liveQueuedSectionIndex];
+      if (qSec.chords[0]) {
+        nextEntry = qSec.chords[0];
+        nextSectionDefaultBeats = getSectionDefaultBeats(qSec, song.timeSignature);
+      }
+    } else if (!this.liveConfig.loopSection && cIdx === chords.length - 1 && sections.length > 1) {
       const nextSec = sections[(secIdx + 1) % sections.length];
-      if (nextSec?.chords[0]) nextSymbol = nextSec.chords[0];
+      if (nextSec?.chords[0]) {
+        nextEntry = nextSec.chords[0];
+        nextSectionDefaultBeats = getSectionDefaultBeats(nextSec, song.timeSignature);
+      }
     }
 
+    const displayMetrics = computeDisplayBeatMetrics(
+      this.liveConfig.baseActive ? beatsPerBar : currentEntry.beats,
+      beatsPerBar,
+      0,
+    );
     const baseVoicing = buildBaseDroneVoicing(song.key, this.liveActiveBaseQuality);
 
     return {
@@ -1778,16 +2008,24 @@ export class AmbientAudioEngine {
       queuedSectionIndex: this.liveQueuedSectionIndex,
       chordIndex: cIdx,
       totalChordsInSection: chords.length,
-      currentChordSymbol: this.liveConfig.baseActive ? baseVoicing.label : currentSymbol,
+      currentChordSymbol: this.liveConfig.baseActive ? baseVoicing.label : currentEntry.chord,
       nextChordSymbol: this.liveConfig.baseActive
         ? this.liveConfig.baseAutoCycle
           ? `Ciclo (${BASE_AUTO_CYCLE_ORDER[(BASE_AUTO_CYCLE_ORDER.indexOf(this.liveActiveBaseQuality) + 1) % BASE_AUTO_CYCLE_ORDER.length].toUpperCase()})`
           : 'Pedal sostenido'
-        : nextSymbol,
+        : nextEntry.chord,
       beatInBar: 1,
       beatsPerBar,
       barInChord: 1,
-      barsPerChord: section.barsPerChord,
+      barsPerChord: Math.max(1, Math.ceil(currentEntry.beats / beatsPerBar)),
+      chordBeats: currentEntry.beats,
+      sectionDefaultBeats,
+      beatInChord: 1,
+      displayBeatCount: displayMetrics.displayBeatCount,
+      displayBeatIndex: 1,
+      chordProgress: 0,
+      nextChordBeats: nextEntry.beats,
+      nextSectionDefaultBeats,
       beatProgress: 0,
       baseActive: this.liveConfig.baseActive,
       baseQuality: this.liveActiveBaseQuality,
@@ -1829,7 +2067,17 @@ export class AmbientAudioEngine {
     );
 
     if (this.lastReportedStudioChord !== -1 && chordIdx !== this.lastReportedStudioChord) {
-      this.callbacks.onChordBoundary?.(this.lastReportedStudioChord, chordIdx, steps.length, false);
+      this.callbacks.onChordBoundary?.(
+        this.lastReportedStudioChord,
+        chordIdx,
+        steps.length,
+        false,
+        {
+          prevChordBeats: barsPerChord * 4,
+          prevSectionIndex: 0,
+          nextSectionIndex: 0,
+        },
+      );
     }
     this.lastReportedStudioChord = chordIdx;
 
@@ -1875,7 +2123,14 @@ export class AmbientAudioEngine {
         steps[barChordIdx],
         3,
       );
-      this.scheduleCustomPatchesForBar(barStartTime, barDur, barVoicing.midiNotes, this.nextBarIndex % barsPerChord === 0);
+      this.scheduleCustomPatchesForBar(
+        barStartTime,
+        barDur,
+        barDur * barsPerChord,
+        barVoicing.midiNotes,
+        this.nextBarIndex % barsPerChord === 0,
+        4,
+      );
 
       this.nextBarIndex += 1;
     }
@@ -1890,29 +2145,42 @@ export class AmbientAudioEngine {
     const beatDur = 60 / Math.max(40, Math.min(160, this.currentState.harmony.bpm));
     const barDur = beatDur * beatsPerBar;
 
-    const lookaheadSec = Math.max(0.24, beatDur * 0.45);
+    // Tight beat-aware lookahead so short 1-beat or 2-beat chords and queued sections respond accurately
+    const lookaheadSec = Math.max(0.18, beatDur * 0.35);
     while (this.liveNextBarTime < now + lookaheadSec) {
-      const barStart = this.liveNextBarTime;
-      const barEnd = barStart + barDur;
+      const segStart = this.liveNextBarTime;
 
       if (this.liveConfig.baseActive) {
-        if (this.liveConfig.baseAutoCycle && this.liveBaseBarCounter > 0 && this.liveBaseBarCounter % 4 === 0) {
+        const barEnd = segStart + barDur;
+        if (
+          this.liveConfig.baseAutoCycle &&
+          this.liveBaseBarCounter > 0 &&
+          this.liveBaseBarCounter % 4 === 0
+        ) {
           const nextIdx =
             (BASE_AUTO_CYCLE_ORDER.indexOf(this.liveActiveBaseQuality) + 1) %
             BASE_AUTO_CYCLE_ORDER.length;
           this.liveActiveBaseQuality = BASE_AUTO_CYCLE_ORDER[nextIdx];
         }
         if (this.liveBaseBarCounter % 2 === 0) {
-          this.triggerBaseDroneBar(barStart, barDur * 2.25, this.liveActiveBaseQuality);
+          this.triggerBaseDroneBar(segStart, barDur * 2.25, this.liveActiveBaseQuality);
         }
         const baseVoicing = buildBaseDroneVoicing(song.key, this.liveActiveBaseQuality);
         this.liveScheduledBars.push({
-          startTime: barStart,
+          startTime: segStart,
           endTime: barEnd,
           sectionIndex: this.liveSectionIndex,
           chordIndex: this.liveChordIndex,
           barInChord: 0,
           barsPerChord: 1,
+          beatOffsetInChord: 0,
+          segmentBeats: beatsPerBar,
+          chordBeats: beatsPerBar,
+          sectionDefaultBeats: beatsPerBar,
+          nextChordBeats: beatsPerBar,
+          nextSectionDefaultBeats: beatsPerBar,
+          globalBeatInBar: 0,
+          beatsPerBar,
           totalChordsInSection: 1,
           currentChordSymbol: baseVoicing.label,
           nextChordSymbol: 'Pedal sostenido',
@@ -1923,72 +2191,105 @@ export class AmbientAudioEngine {
           boundaryEmitted: true,
         });
         this.liveBaseBarCounter += 1;
+        this.liveGlobalBeatInBar = 0;
         this.liveNextBarTime = barEnd;
         continue;
       }
 
-      // Handle queued section transition cleanly at bar boundary
-      let sectionChanged = false;
       const sections = song.sections;
+      let sectionChanged = false;
 
-      if (this.liveQueuedSectionIndex !== null) {
+      // Quantize queued section transitions cleanly to the end of the global bar
+      // (or chord boundary after a split-bar section finishes) so it never enters off-beat
+      if (this.liveQueuedSectionIndex !== null && this.liveGlobalBeatInBar < 0.001) {
         this.liveSectionIndex = this.liveQueuedSectionIndex;
         this.liveQueuedSectionIndex = null;
         this.liveChordIndex = 0;
-        this.liveBarInChord = 0;
+        this.liveBeatInChord = 0;
+        this.liveGlobalBeatInBar = 0;
         sectionChanged = true;
       }
 
-      const activeSecIdx = this.liveSectionIndex;
-      const activeChordIdx = this.liveChordIndex;
-      const activeBarInChord = this.liveBarInChord;
-
+      const activeSecIdx = Math.min(this.liveSectionIndex, Math.max(0, sections.length - 1));
       const section = sections[activeSecIdx] ?? sections[0];
       const chords = section.chords;
-      const symbol = chords[activeChordIdx % chords.length] ?? song.key;
-      const parsed = parseAmericanChord(symbol);
+      const activeChordIdx = this.liveChordIndex % chords.length;
+      const sectionDefaultBeats = getSectionDefaultBeats(section, song.timeSignature);
+      const chordEntry = chords[activeChordIdx] ?? { chord: song.key, beats: sectionDefaultBeats };
+      const chordBeats = Math.max(0.25, chordEntry.beats);
+
+      const beatOffsetInChord = this.liveBeatInChord;
+      const globalBeatInBar = this.liveGlobalBeatInBar;
+      const remainingInChord = Math.max(0.25, chordBeats - beatOffsetInChord);
+      const remainingInBar = Math.max(0.25, beatsPerBar - globalBeatInBar);
+
+      // Slice cleanly at the earlier of: chord end OR global bar end
+      const segmentBeats = Number(Math.min(remainingInChord, remainingInBar).toFixed(4));
+      const segDur = segmentBeats * beatDur;
+      const segEnd = segStart + segDur;
+      const chordDuration = chordBeats * beatDur;
+      const isChordDownbeat = beatOffsetInChord < 0.001;
+      const activeBarInChord = Math.floor((beatOffsetInChord + 0.001) / beatsPerBar);
+
+      const parsed = parseAmericanChord(chordEntry.chord);
       const voiced = voiceLeadChord(parsed, this.livePrevUpperNotes, 60);
-      this.livePrevUpperNotes = voiced.upperNotes;
-
-      const isChordDownbeat = activeBarInChord === 0;
-      const chordDuration = barDur * Math.max(1, Math.round(section.barsPerChord));
-
-      // Compute exact next chord symbol for display during THIS sounding bar
-      let nextChordSymbol = chords[(activeChordIdx + 1) % chords.length] ?? symbol;
-      if (!this.liveConfig.loopSection && activeChordIdx === chords.length - 1 && sections.length > 1) {
-        const nextSec = sections[(activeSecIdx + 1) % sections.length];
-        if (nextSec?.chords[0]) nextChordSymbol = nextSec.chords[0];
+      if (isChordDownbeat) {
+        this.livePrevUpperNotes = voiced.upperNotes;
       }
 
-      // Schedule lush voice-led voices across active worlds & custom sounds
+      // Determine upcoming chord & duration for Stage Next Chord card
+      let nextEntry = chords[(activeChordIdx + 1) % chords.length] ?? chordEntry;
+      let nextSectionDefaultBeats = sectionDefaultBeats;
+      if (!this.liveConfig.loopSection && activeChordIdx === chords.length - 1 && sections.length > 1) {
+        const nextSec = sections[(activeSecIdx + 1) % sections.length];
+        if (nextSec?.chords[0]) {
+          nextEntry = nextSec.chords[0];
+          nextSectionDefaultBeats = getSectionDefaultBeats(nextSec, song.timeSignature);
+        }
+      }
+
+      // Schedule lush voice-led voices with adaptive short-chord attack/release when chordBeats <= 2
       this.scheduleLiveChordVoices(
-        barStart,
-        barDur,
+        segStart,
+        segDur,
         chordDuration,
         beatDur,
         voiced.bassMidi,
         voiced.upperNotes,
         isChordDownbeat,
+        chordBeats,
+        segmentBeats,
+        globalBeatInBar,
+        beatsPerBar,
       );
 
-      // Determine whether entering THIS bar represents a chord or section boundary
+      // Detect chord or section boundary (supports multi-chord AND 1-chord sections)
       const isNewChordBoundary =
         this.liveLastScheduledChordIdx !== -1 &&
-        (activeChordIdx !== this.liveLastScheduledChordIdx ||
+        (isChordDownbeat ||
+          activeChordIdx !== this.liveLastScheduledChordIdx ||
           activeSecIdx !== this.liveLastScheduledSectionIdx ||
           sectionChanged);
 
       const baseVoicing = buildBaseDroneVoicing(song.key, this.liveActiveBaseQuality);
       this.liveScheduledBars.push({
-        startTime: barStart,
-        endTime: barEnd,
+        startTime: segStart,
+        endTime: segEnd,
         sectionIndex: activeSecIdx,
         chordIndex: activeChordIdx,
         barInChord: activeBarInChord,
-        barsPerChord: section.barsPerChord,
+        barsPerChord: Math.max(1, Math.ceil(chordBeats / beatsPerBar)),
+        beatOffsetInChord,
+        segmentBeats,
+        chordBeats,
+        sectionDefaultBeats,
+        nextChordBeats: nextEntry.beats,
+        nextSectionDefaultBeats,
+        globalBeatInBar,
+        beatsPerBar,
         totalChordsInSection: chords.length,
-        currentChordSymbol: symbol,
-        nextChordSymbol,
+        currentChordSymbol: chordEntry.chord,
+        nextChordSymbol: nextEntry.chord,
         sectionName: section.name,
         isBase: false,
         baseQuality: this.liveActiveBaseQuality,
@@ -1999,6 +2300,9 @@ export class AmbientAudioEngine {
               nextChordIdx: activeChordIdx,
               prevTotalChords: this.liveLastScheduledTotalChords,
               sectionChanged: sectionChanged || activeSecIdx !== this.liveLastScheduledSectionIdx,
+              prevChordBeats: this.liveLastScheduledChordBeats,
+              prevSectionIndex: this.liveLastScheduledSectionIdx,
+              nextSectionIndex: activeSecIdx,
             }
           : undefined,
         boundaryEmitted: false,
@@ -2007,24 +2311,36 @@ export class AmbientAudioEngine {
       this.liveLastScheduledChordIdx = activeChordIdx;
       this.liveLastScheduledSectionIdx = activeSecIdx;
       this.liveLastScheduledTotalChords = chords.length;
+      this.liveLastScheduledChordBeats = chordBeats;
 
-      // Advance lookahead scheduling cursors for the NEXT bar
-      this.liveBarInChord += 1;
-      if (this.liveBarInChord >= section.barsPerChord) {
-        this.liveBarInChord = 0;
-        this.liveChordIndex += 1;
-        if (this.liveChordIndex >= chords.length) {
-          this.liveChordIndex = 0;
-          if (!this.liveConfig.loopSection && sections.length > 1) {
-            this.liveSectionIndex = (this.liveSectionIndex + 1) % sections.length;
-          }
-        }
+      // Advance beat-based lookahead scheduling cursors for the NEXT segment
+      const nextBeatInChord = Number((beatOffsetInChord + segmentBeats).toFixed(4));
+      let nextGlobalBeat = Number(((globalBeatInBar + segmentBeats) % beatsPerBar).toFixed(4));
+      if (nextGlobalBeat >= beatsPerBar - 0.001 || nextGlobalBeat < 0.001) {
+        nextGlobalBeat = 0;
       }
 
-      this.liveNextBarTime = barEnd;
+      if (nextBeatInChord >= chordBeats - 0.001) {
+        this.liveBeatInChord = 0;
+        this.liveChordIndex = activeChordIdx + 1;
+
+        if (this.liveChordIndex >= chords.length) {
+          this.liveChordIndex = 0;
+          // Section finished: align next section/loop cleanly to beat 1
+          nextGlobalBeat = 0;
+          if (!this.liveConfig.loopSection && sections.length > 1) {
+            this.liveSectionIndex = (activeSecIdx + 1) % sections.length;
+          }
+        }
+      } else {
+        this.liveBeatInChord = nextBeatInChord;
+      }
+
+      this.liveGlobalBeatInBar = nextGlobalBeat;
+      this.liveNextBarTime = segEnd;
     }
 
-    // Fire chord change & boundary callbacks at the EXACT audible bar start time
+    // Fire chord change & boundary callbacks at the EXACT audible segment start time
     for (const bar of this.liveScheduledBars) {
       if (!bar.boundaryEmitted && now >= bar.startTime - 0.015) {
         bar.boundaryEmitted = true;
@@ -2034,6 +2350,11 @@ export class AmbientAudioEngine {
             bar.chordBoundary.nextChordIdx,
             bar.chordBoundary.prevTotalChords,
             bar.chordBoundary.sectionChanged,
+            {
+              prevChordBeats: bar.chordBoundary.prevChordBeats ?? bar.chordBeats ?? beatsPerBar,
+              prevSectionIndex: bar.chordBoundary.prevSectionIndex ?? bar.sectionIndex,
+              nextSectionIndex: bar.chordBoundary.nextSectionIndex ?? bar.sectionIndex,
+            },
           );
         }
         this.callbacks.onChordChange?.({
@@ -2047,8 +2368,8 @@ export class AmbientAudioEngine {
       }
     }
 
-    // Prune expired bars safely
-    if (this.liveScheduledBars.length > 8) {
+    // Prune expired segments safely
+    if (this.liveScheduledBars.length > 12) {
       this.liveScheduledBars = this.liveScheduledBars.filter((b) => b.endTime >= now - 1.0);
     }
 
@@ -2107,13 +2428,17 @@ export class AmbientAudioEngine {
   }
 
   private scheduleLiveChordVoices(
-    barStart: number,
-    barDur: number,
+    segStart: number,
+    segDur: number,
     chordDur: number,
     beatDur: number,
     bassMidi: number,
     upperNotes: number[],
     isChordDownbeat: boolean,
+    chordBeats: number,
+    segmentBeats: number,
+    globalBeatInBar: number,
+    beatsPerBar: number,
   ): void {
     if (!this.graph) return;
     const track = (node: AudioScheduledSourceNode) => {
@@ -2121,10 +2446,13 @@ export class AmbientAudioEngine {
       node.onended = () => this.activeNodes.delete(node);
     };
 
+    const isShortChord = chordBeats <= 2;
     const fullPool = [...upperNotes, ...upperNotes.map((n) => n + 12)];
 
     if (isChordDownbeat) {
-      // Sustained pad, choir, drone & sub layers trigger once per chord with smooth overlap
+      // Sustained pad, choir, drone & sub layers trigger once per chord.
+      // When chordBeats <= 2, apply temporary adaptive attack/release cap (<= 30% of chord duration)
+      // without mutating the user's configured channel ADSR parameters.
       const padLayers: { id: WorldId; midi: number; extra: number[]; vel: number }[] = [
         { id: 'puerto_nubes', midi: upperNotes[0], extra: upperNotes.slice(1, 4), vel: 0.74 },
         { id: 'santuario_legado', midi: upperNotes[0], extra: upperNotes.slice(1, 4), vel: 0.72 },
@@ -2134,29 +2462,41 @@ export class AmbientAudioEngine {
       ];
 
       for (const layer of padLayers) {
+        const ch = this.currentState.channels[layer.id];
+        const caps = isShortChord
+          ? {
+              maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur),
+              maxReleaseSec: computeAdaptiveReleaseSec(ch.adsr.release, chordBeats, chordDur),
+            }
+          : undefined;
+
         AmbientAudioEngine.triggerWorldVoice(
           this.graph,
           {
             worldId: layer.id,
-            time: barStart,
-            duration: chordDur * 1.02,
+            time: segStart,
+            duration: chordDur * (isShortChord ? 1.0 : 1.02),
             midi: layer.midi,
             extraNotes: layer.extra,
             velocity: layer.vel,
             chordIndex: this.liveChordIndex,
             isAccent: true,
           },
-          this.currentState.channels[layer.id],
+          ch,
           track,
+          caps,
         );
       }
     }
 
-    // Rhythmic / Arpeggio / Keyboard layers respond every bar smoothly
-    const beatsInBar = Math.max(2, Math.round(barDur / beatDur));
-    for (let b = 0; b < beatsInBar; b++) {
-      const t = barStart + b * beatDur;
-      const arpNote = fullPool[b % fullPool.length] ?? upperNotes[0];
+    // Rhythmic / Arpeggio / Keyboard layers respond accurately to each beat in the segment
+    const beatCount = Math.max(1, Math.ceil(segmentBeats - 0.001));
+    for (let b = 0; b < beatCount; b++) {
+      const t = segStart + b * beatDur;
+      const remainingBeatDur = Math.min(beatDur, Math.max(0.08, segDur - b * beatDur));
+      const barPos = Math.floor(globalBeatInBar + b) % beatsPerBar;
+      const isDownbeat = isChordDownbeat && b === 0;
+      const arpNote = fullPool[(barPos + b) % fullPool.length] ?? upperNotes[0];
 
       // Bóvedas de Latón (Arpegio)
       AmbientAudioEngine.triggerWorldVoice(
@@ -2164,9 +2504,9 @@ export class AmbientAudioEngine {
         {
           worldId: 'bovedas_laton',
           time: t,
-          duration: beatDur * 1.6,
+          duration: remainingBeatDur * (isShortChord ? 1.15 : 1.6),
           midi: arpNote,
-          velocity: b === 0 ? 0.62 : 0.45,
+          velocity: isDownbeat || barPos === 0 ? 0.62 : 0.45,
           chordIndex: this.liveChordIndex,
           isAccent: true,
         },
@@ -2174,73 +2514,102 @@ export class AmbientAudioEngine {
         track,
       );
 
-      // Atrio Aero (Y2K Rhodes) on downbeat & beat 3
-      if (b === 0 || b === 2) {
+      // Atrio Aero (Y2K Rhodes) on chord downbeat & bar beats 1 / 3
+      if (isDownbeat || barPos === 0 || barPos === 2) {
+        const ch = this.currentState.channels.atrio_aero;
+        const caps = isShortChord
+          ? { maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur) }
+          : undefined;
         AmbientAudioEngine.triggerWorldVoice(
           this.graph,
           {
             worldId: 'atrio_aero',
             time: t,
-            duration: beatDur * 2.2,
+            duration: Math.min(chordDur, beatDur * (isShortChord ? 1.3 : 2.2)),
             midi: upperNotes[b % upperNotes.length],
-            extraNotes: b === 0 ? upperNotes.slice(1, 3) : undefined,
-            velocity: b === 0 ? 0.56 : 0.42,
+            extraNotes: isDownbeat || barPos === 0 ? upperNotes.slice(1, 3) : undefined,
+            velocity: isDownbeat || barPos === 0 ? 0.56 : 0.42,
             chordIndex: this.liveChordIndex,
-            isAccent: b === 0,
+            isAccent: isDownbeat || barPos === 0,
           },
-          this.currentState.channels.atrio_aero,
+          ch,
           track,
+          caps,
         );
       }
 
-      // Margen de Tinta (Minimalist Piano) on downbeat & beat 2.5
-      if (b === 0) {
+      // Margen de Tinta (Minimalist Piano) on chord downbeat or bar downbeat
+      if (isDownbeat || barPos === 0) {
+        const ch = this.currentState.channels.margen_tinta;
+        const caps = isShortChord
+          ? { maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur) }
+          : undefined;
         AmbientAudioEngine.triggerWorldVoice(
           this.graph,
           {
             worldId: 'margen_tinta',
             time: t,
-            duration: beatDur * 3.0,
+            duration: Math.min(chordDur * 1.15, beatDur * 3.0),
             midi: upperNotes[0],
             extraNotes: [bassMidi + 12, upperNotes[upperNotes.length - 1]],
             velocity: 0.58,
             chordIndex: this.liveChordIndex,
             isAccent: true,
           },
-          this.currentState.channels.margen_tinta,
+          ch,
           track,
+          caps,
         );
       }
     }
 
-    this.scheduleCustomPatchesForBar(barStart, barDur, [bassMidi, ...upperNotes], isChordDownbeat);
+    this.scheduleCustomPatchesForBar(
+      segStart,
+      segDur,
+      chordDur,
+      [bassMidi, ...upperNotes],
+      isChordDownbeat,
+      chordBeats,
+    );
   }
 
   private scheduleCustomPatchesForBar(
-    barStart: number,
-    barDur: number,
+    segStart: number,
+    segDur: number,
+    chordDur: number,
     chordNotes: number[],
     isChordDownbeat: boolean,
+    chordBeats: number,
   ): void {
     if (!this.graph || this.customSounds.length === 0) return;
     const track = (node: AudioScheduledSourceNode) => {
       this.activeNodes.add(node);
       node.onended = () => this.activeNodes.delete(node);
     };
+    const isShortChord = chordBeats <= 2;
 
     for (const patch of this.customSounds) {
+      const caps = isShortChord
+        ? {
+            maxAttackSec: computeAdaptiveAttackSec(patch.adsr.attack, chordBeats, chordDur),
+            maxReleaseSec: computeAdaptiveReleaseSec(patch.adsr.release, chordBeats, chordDur),
+          }
+        : undefined;
+
       if (patch.role === 'arpegio' || patch.role === 'melodico') {
-        const subDur = barDur / 4;
-        for (let i = 0; i < 4; i++) {
+        const steps = Math.max(1, Math.min(4, Math.round(chordBeats)));
+        const subDur = segDur / steps;
+        for (let i = 0; i < steps; i++) {
           const note = chordNotes[i % chordNotes.length] ?? 60;
           AmbientAudioEngine.triggerCustomVoice(
             this.graph,
             patch,
             [note],
-            barStart + i * subDur,
-            subDur * 1.4,
+            segStart + i * subDur,
+            subDur * 1.35,
             i === 0 ? 0.68 : 0.48,
             track,
+            caps,
           );
         }
       } else if (isChordDownbeat) {
@@ -2248,10 +2617,11 @@ export class AmbientAudioEngine {
           this.graph,
           patch,
           chordNotes,
-          barStart,
-          barDur * 1.9,
+          segStart,
+          chordDur * (isShortChord ? 1.0 : 1.02),
           0.7,
           track,
+          caps,
         );
       }
     }

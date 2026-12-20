@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AmbientAudioEngine,
+  computeDisplayBeatMetrics,
   type LiveChordStatus,
   type LiveStageTelemetry,
 } from './audio/AmbientAudioEngine';
 import {
   EXAMPLE_LIVE_SONG,
+  formatBeatCount,
   getBeatsPerBar,
+  getSectionDefaultBeats,
+  getSectionTotalBeats,
+  getSongTotalBeats,
   normalizeKeyToRootNote,
   parseLiveSongJson,
   transposeLiveSong,
@@ -88,8 +93,17 @@ function buildStaticTelemetry(
   baseQuality: BaseQuality,
 ): LiveStageTelemetry {
   const sec = song.sections[0] ?? EXAMPLE_LIVE_SONG.sections[0];
-  const currentChord = sec.chords[0] ?? song.key;
-  const nextChord = sec.chords[1] ?? song.sections[1]?.chords[0] ?? currentChord;
+  const beatsPerBar = getBeatsPerBar(song.timeSignature);
+  const sectionDefaultBeats = getSectionDefaultBeats(sec, song.timeSignature);
+  const currentEntry = sec.chords[0] ?? { chord: song.key, beats: sectionDefaultBeats };
+  const nextSec = sec.chords.length > 1 ? sec : song.sections[1] ?? sec;
+  const nextEntry = sec.chords[1] ?? song.sections[1]?.chords[0] ?? currentEntry;
+  const nextSectionDefaultBeats = getSectionDefaultBeats(nextSec, song.timeSignature);
+  const displayMetrics = computeDisplayBeatMetrics(
+    baseActive ? beatsPerBar : currentEntry.beats,
+    beatsPerBar,
+    0,
+  );
   const qualLabel =
     baseQuality === 'natural' ? song.key : `${song.key}${baseQuality}`;
 
@@ -98,16 +112,73 @@ function buildStaticTelemetry(
     queuedSectionIndex: null,
     chordIndex: 0,
     totalChordsInSection: sec.chords.length,
-    currentChordSymbol: baseActive ? `BASE (${qualLabel})` : currentChord,
-    nextChordSymbol: baseActive ? qualLabel : nextChord,
+    currentChordSymbol: baseActive ? `BASE (${qualLabel})` : currentEntry.chord,
+    nextChordSymbol: baseActive ? qualLabel : nextEntry.chord,
     beatInBar: 1,
-    beatsPerBar: getBeatsPerBar(song.timeSignature),
+    beatsPerBar,
     barInChord: 1,
-    barsPerChord: sec.barsPerChord,
+    barsPerChord: Math.max(1, Math.ceil(currentEntry.beats / beatsPerBar)),
+    chordBeats: currentEntry.beats,
+    sectionDefaultBeats,
+    beatInChord: 1,
+    displayBeatCount: displayMetrics.displayBeatCount,
+    displayBeatIndex: 1,
+    chordProgress: 0,
+    nextChordBeats: nextEntry.beats,
+    nextSectionDefaultBeats,
     beatProgress: 0,
     baseActive,
     baseQuality,
     baseLabel: qualLabel,
+  };
+}
+
+function getLiveSequenceMetrics(
+  song: LiveSong,
+  sectionIndex: number,
+  chordIndex: number,
+  loopSection: boolean,
+): {
+  currentIdx: number;
+  totalChords: number;
+  completedBeats: number;
+  totalBeats: number;
+} {
+  const safeSecIdx = Math.max(0, Math.min(sectionIndex, song.sections.length - 1));
+  const sec = song.sections[safeSecIdx] ?? EXAMPLE_LIVE_SONG.sections[0];
+  const safeChordIdx = Math.max(0, Math.min(chordIndex, Math.max(0, sec.chords.length - 1)));
+
+  if (loopSection || song.sections.length <= 1) {
+    const totalBeats = getSectionTotalBeats(sec);
+    const completedBeats = sec.chords
+      .slice(0, safeChordIdx)
+      .reduce((sum, c) => sum + c.beats, 0);
+    return {
+      currentIdx: safeChordIdx,
+      totalChords: Math.max(1, sec.chords.length),
+      completedBeats,
+      totalBeats,
+    };
+  }
+
+  let currentIdx = safeChordIdx;
+  let completedBeats = sec.chords
+    .slice(0, safeChordIdx)
+    .reduce((sum, c) => sum + c.beats, 0);
+  for (let i = 0; i < safeSecIdx; i++) {
+    currentIdx += song.sections[i].chords.length;
+    completedBeats += getSectionTotalBeats(song.sections[i]);
+  }
+  const totalChords = Math.max(
+    1,
+    song.sections.reduce((sum, s) => sum + s.chords.length, 0),
+  );
+  const totalBeats = getSongTotalBeats(song);
+  return {
+    currentIdx,
+    totalChords,
+    completedBeats,
+    totalBeats,
   };
 }
 
@@ -182,6 +253,10 @@ export default function App() {
   liveTelemetryRef.current = liveTelemetry;
   const liveChordRef = useRef<LiveChordStatus>(liveChord);
   liveChordRef.current = liveChord;
+  const liveSongRef = useRef<LiveSong>(liveSong);
+  liveSongRef.current = liveSong;
+  const loopSectionRef = useRef<boolean>(loopSection);
+  loopSectionRef.current = loopSection;
 
   const showNotice = useCallback((msg: string) => {
     setLiveNotice(msg);
@@ -241,7 +316,7 @@ export default function App() {
         onLiveTelemetry: (telemetry) => {
           setLiveTelemetry(telemetry);
         },
-        onChordBoundary: (prevIdx, nextIdx, totalChords, sectionChanged) => {
+        onChordBoundary: (prevIdx, nextIdx, totalChords, sectionChanged, meta) => {
           const currStatus = recordingStatusRef.current;
           if (
             currStatus.phase !== 'RECORDING_SEQ' &&
@@ -250,13 +325,48 @@ export default function App() {
             return;
           }
 
+          const deltaBeats = meta?.prevChordBeats ?? 0;
+          let effPrevIdx = prevIdx;
+          let effNextIdx = nextIdx;
+          let effTotal = totalChords;
+          let effBoundaryFinished = sectionChanged;
+          let effTotalBeats = currStatus.totalBeats;
+
+          if (appModeRef.current === 'live') {
+            const song = liveSongRef.current;
+            const prevSecIdx = meta?.prevSectionIndex ?? liveTelemetryRef.current.sectionIndex;
+            const nextSecIdx = meta?.nextSectionIndex ?? liveTelemetryRef.current.sectionIndex;
+            const isLoop = loopSectionRef.current || song.sections.length <= 1;
+
+            if (isLoop) {
+              const sec = song.sections[prevSecIdx] ?? song.sections[0];
+              effTotal = Math.max(1, sec.chords.length);
+              effTotalBeats = getSectionTotalBeats(sec);
+              effBoundaryFinished = sectionChanged || prevIdx >= effTotal - 1 || nextIdx === 0;
+            } else {
+              const prevMetrics = getLiveSequenceMetrics(song, prevSecIdx, prevIdx, false);
+              const nextMetrics = getLiveSequenceMetrics(song, nextSecIdx, nextIdx, false);
+              effPrevIdx = prevMetrics.currentIdx;
+              effNextIdx = nextMetrics.currentIdx;
+              effTotal = nextMetrics.totalChords;
+              effTotalBeats = nextMetrics.totalBeats;
+              const wrappedFullSong =
+                prevSecIdx === song.sections.length - 1 &&
+                nextSecIdx === 0 &&
+                nextIdx === 0;
+              effBoundaryFinished = wrappedFullSong || effPrevIdx >= effTotal - 1;
+            }
+          }
+
           const { nextStatus, shouldFinalizeNow } =
             advanceSequenceRecorderOnChordBoundary(
               currStatus,
-              prevIdx,
-              nextIdx,
-              totalChords,
-              sectionChanged,
+              effPrevIdx,
+              effNextIdx,
+              effTotal,
+              effBoundaryFinished,
+              deltaBeats,
+              effTotalBeats,
             );
           recordingStatusRef.current = nextStatus;
           setRecordingStatus(nextStatus);
@@ -398,15 +508,27 @@ export default function App() {
     const getChordMeta = () => {
       if (appModeRef.current === 'live') {
         const tel = liveTelemetryRef.current;
+        const m = getLiveSequenceMetrics(
+          liveSongRef.current,
+          tel.sectionIndex,
+          tel.chordIndex,
+          loopSectionRef.current,
+        );
         return {
-          idx: tel.chordIndex,
-          total: Math.max(1, tel.totalChordsInSection),
+          idx: m.currentIdx,
+          total: m.totalChords,
+          totalBeats: m.totalBeats,
+          completedBeats: m.completedBeats,
         };
       }
       const steps = getActiveChordSteps(studioStateRef.current.harmony);
+      const barsPerChord = studioStateRef.current.harmony.barsPerChord;
+      const idx = liveChordRef.current.chordIndex % Math.max(1, steps.length);
       return {
-        idx: liveChordRef.current.chordIndex % Math.max(1, steps.length),
+        idx,
         total: Math.max(1, steps.length),
+        totalBeats: steps.length * barsPerChord * 4,
+        completedBeats: idx * barsPerChord * 4,
       };
     };
 
@@ -415,12 +537,12 @@ export default function App() {
     }
 
     if (curr.phase === 'RECORDING_SEQ') {
-      const { idx, total } = getChordMeta();
-      const next = transitionRequestStopSequence(curr, idx, total);
+      const { idx, total, totalBeats, completedBeats } = getChordMeta();
+      const next = transitionRequestStopSequence(curr, idx, total, totalBeats, completedBeats);
       recordingStatusRef.current = next;
       setRecordingStatus(next);
       showNotice(
-        `Terminando secuencia (${next.currentChordStep}/${next.totalChordSteps})... se guardará al completar el último acorde y su cola de reverb.`,
+        `Terminando secuencia (${next.currentChordStep}/${next.totalChordSteps} · ${formatBeatCount(totalBeats)} tiempos)... se guardará al completar el último tiempo del último acorde y su cola de reverb.`,
       );
       return;
     }
@@ -430,12 +552,12 @@ export default function App() {
         await engine.startLive(studioStateRef.current, customSoundsRef.current);
       }
       await engine.startLiveRecording();
-      const { idx, total } = getChordMeta();
-      const next = transitionStartSequenceRecording(curr, idx, total);
+      const { idx, total, totalBeats, completedBeats } = getChordMeta();
+      const next = transitionStartSequenceRecording(curr, idx, total, totalBeats, completedBeats);
       recordingStatusRef.current = next;
       setRecordingStatus(next);
       showNotice(
-        `Grabando secuencia completa (${next.currentChordStep}/${next.totalChordSteps}). Pulsa de nuevo para finalizar al cierre del ciclo.`,
+        `Grabando secuencia (${next.currentChordStep}/${next.totalChordSteps} · ${formatBeatCount(totalBeats)} tiempos totales). Pulsa de nuevo para cerrar al finalizar el último acorde.`,
       );
     } catch (err) {
       showNotice(

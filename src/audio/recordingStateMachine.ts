@@ -35,6 +35,8 @@ export function transitionStartSequenceRecording(
   prev: RecordingStatus,
   currentChordIndex: number,
   totalChords: number,
+  totalBeats?: number,
+  completedBeats = 0,
 ): RecordingStatus {
   const safeTotal = Math.max(1, totalChords);
   const safeStep = ((currentChordIndex % safeTotal) + safeTotal) % safeTotal + 1;
@@ -44,6 +46,8 @@ export function transitionStartSequenceRecording(
     currentChordStep: safeStep,
     totalChordSteps: safeTotal,
     elapsedSec: 0,
+    totalBeats,
+    completedBeats,
   };
 }
 
@@ -51,6 +55,8 @@ export function transitionRequestStopSequence(
   prev: RecordingStatus,
   currentChordIndex: number,
   totalChords: number,
+  totalBeats?: number,
+  completedBeats?: number,
 ): RecordingStatus {
   if (prev.phase !== 'RECORDING_SEQ') return prev;
   const safeTotal = Math.max(1, totalChords);
@@ -60,6 +66,8 @@ export function transitionRequestStopSequence(
     phase: 'FINISHING_SEQUENCE',
     currentChordStep: safeStep,
     totalChordSteps: safeTotal,
+    totalBeats: totalBeats ?? prev.totalBeats,
+    completedBeats: completedBeats ?? prev.completedBeats,
   };
 }
 
@@ -71,8 +79,8 @@ export interface SequenceBoundaryCheck {
 /**
  * Called whenever the musical clock advances to a new chord step (0-based).
  * While in FINISHING_SEQUENCE, tracks k/N updates (e.g. 5/8 -> 6/8 -> 7/8 -> 8/8)
- * and signals `shouldFinalizeNow = true` right when chord N/N finishes and wraps
- * back to chord 0 (or next section begins).
+ * and signals `shouldFinalizeNow = true` right when chord N/N completes its final beat
+ * and wraps back to chord 0 (or target section/song boundary completes).
  */
 export function advanceSequenceRecorderOnChordBoundary(
   prev: RecordingStatus,
@@ -80,9 +88,16 @@ export function advanceSequenceRecorderOnChordBoundary(
   nextChordZeroBased: number,
   totalChords: number,
   sectionChanged = false,
+  deltaBeats = 0,
+  totalBeats?: number,
 ): SequenceBoundaryCheck {
   const safeTotal = Math.max(1, totalChords);
   const nextStepOneBased = ((nextChordZeroBased % safeTotal) + safeTotal) % safeTotal + 1;
+  const resolvedTotalBeats = totalBeats ?? prev.totalBeats;
+  const nextCompletedBeats =
+    prev.completedBeats !== undefined
+      ? Math.min(resolvedTotalBeats ?? Infinity, prev.completedBeats + Math.max(0, deltaBeats))
+      : undefined;
 
   if (prev.phase === 'RECORDING_SEQ') {
     return {
@@ -90,6 +105,8 @@ export function advanceSequenceRecorderOnChordBoundary(
         ...prev,
         currentChordStep: nextStepOneBased,
         totalChordSteps: safeTotal,
+        totalBeats: resolvedTotalBeats,
+        completedBeats: nextCompletedBeats,
       },
       shouldFinalizeNow: false,
     };
@@ -107,6 +124,8 @@ export function advanceSequenceRecorderOnChordBoundary(
           ...prev,
           currentChordStep: safeTotal,
           totalChordSteps: safeTotal,
+          totalBeats: resolvedTotalBeats,
+          completedBeats: resolvedTotalBeats ?? nextCompletedBeats,
         },
         shouldFinalizeNow: true,
       };
@@ -117,6 +136,8 @@ export function advanceSequenceRecorderOnChordBoundary(
         ...prev,
         currentChordStep: nextStepOneBased,
         totalChordSteps: safeTotal,
+        totalBeats: resolvedTotalBeats,
+        completedBeats: nextCompletedBeats,
       },
       shouldFinalizeNow: false,
     };
@@ -137,6 +158,8 @@ export function transitionRecordingIdle(prev: RecordingStatus): RecordingStatus 
     ...prev,
     phase: 'IDLE',
     elapsedSec: 0,
+    completedBeats: undefined,
+    totalBeats: undefined,
   };
 }
 

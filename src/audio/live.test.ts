@@ -1,10 +1,19 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { selectActiveScheduledBar, type ScheduledLiveBar } from './AmbientAudioEngine';
+import {
+  computeAdaptiveAttackSec,
+  computeAdaptiveReleaseSec,
+  computeDisplayBeatMetrics,
+  selectActiveScheduledBar,
+  type ScheduledLiveBar,
+} from './AmbientAudioEngine';
 import {
   buildBaseDroneVoicing,
   EXAMPLE_LIVE_SONG,
+  formatLiveSongJson,
   getBeatsPerBar,
+  getSectionTotalBeats,
+  getSongTotalBeats,
   parseAmericanChord,
   parseLiveSongJson,
   transposeChordSymbol,
@@ -205,11 +214,29 @@ describe('Live Key Transposition, Pad Sound Bank & Bar-1 Telemetry Sync', () => 
 
     const songInA = transposeLiveSong(EXAMPLE_LIVE_SONG, 'A');
     assert.equal(songInA.key, 'A');
-    assert.deepEqual(songInA.sections[0].chords, ['A', 'E/G#', 'F#m7', 'Dadd9']);
+    assert.deepEqual(
+      songInA.sections[0].chords,
+      [
+        { chord: 'A', beats: 8 },
+        { chord: 'E/G#', beats: 8 },
+        { chord: 'F#m7', beats: 8 },
+        { chord: 'Dadd9', beats: 8 },
+      ],
+    );
+    // Split-bar chord beats in Coro are strictly preserved on key transposition
+    assert.deepEqual(songInA.sections[2].chords, [
+      { chord: 'Dadd9', beats: 4 },
+      { chord: 'A', beats: 4 },
+      { chord: 'E', beats: 2 },
+      { chord: 'F#m7', beats: 2 },
+    ]);
 
     const songInF = transposeLiveSong(EXAMPLE_LIVE_SONG, 'F');
     assert.equal(songInF.key, 'F');
-    assert.deepEqual(songInF.sections[0].chords, ['F', 'C/E', 'Dm7', 'Bbadd9']);
+    assert.deepEqual(
+      songInF.sections[0].chords.map((c) => c.chord),
+      ['F', 'C/E', 'Dm7', 'Bbadd9'],
+    );
   });
 
   it('applies all 8 Live Pad Sound Profiles while preserving BPM, Master EQ & HPF/LPF filters', () => {
@@ -305,6 +332,187 @@ describe('Live Key Transposition, Pad Sound Bank & Bar-1 Telemetry Sync', () => 
     const atBar3Start = selectActiveScheduledBar(queue, 10.0 + barDur * 2 + 0.1);
     assert.equal(atBar3Start?.barInChord, 0);
     assert.equal(atBar3Start?.currentChordSymbol, 'D/F#');
+  });
+});
+
+describe('Per-Chord Beat Durations, 3-Format JSON Parser & Adaptive Short-Chord Attack', () => {
+  it('normalizes legacy strings, explicit objects, and D:2 shorthand dynamically by timeSignature', () => {
+    const raw44 = JSON.stringify({
+      title: 'Split Bar Worship',
+      key: 'G',
+      bpm: 74,
+      timeSignature: '4/4',
+      sections: [
+        {
+          name: 'Coro',
+          type: 'chorus',
+          barsPerChord: 1,
+          chords: ['Cadd9', { chord: 'D/F#', beats: 2 }, 'Em7:2', 'G:1', { chord: 'D', beats: 3 }],
+        },
+      ],
+    });
+    const res44 = parseLiveSongJson(raw44);
+    assert.equal(res44.error, undefined);
+    assert.ok(res44.song);
+    assert.deepEqual(res44.song.sections[0].chords, [
+      { chord: 'Cadd9', beats: 4 },
+      { chord: 'D/F#', beats: 2 },
+      { chord: 'Em7', beats: 2 },
+      { chord: 'G', beats: 1 },
+      { chord: 'D', beats: 3 },
+    ]);
+    assert.equal(getSectionTotalBeats(res44.song.sections[0]), 12);
+    assert.equal(getSongTotalBeats(res44.song), 12);
+
+    // 3/4 timeSignature -> default barsPerChord(2) * 3 = 6 beats
+    const raw34 = JSON.stringify({
+      title: 'Vals 3/4',
+      key: 'D',
+      bpm: 84,
+      timeSignature: '3/4',
+      sections: [{ name: 'Verso', type: 'verse', barsPerChord: 2, chords: ['D', 'A/C#:1', 'Bm7:2'] }],
+    });
+    const res34 = parseLiveSongJson(raw34);
+    assert.equal(res34.error, undefined);
+    assert.deepEqual(res34.song?.sections[0].chords, [
+      { chord: 'D', beats: 6 },
+      { chord: 'A/C#', beats: 1 },
+      { chord: 'Bm7', beats: 2 },
+    ]);
+    assert.equal(getSectionTotalBeats(res34.song!.sections[0]), 9);
+
+    // 6/8 timeSignature -> default barsPerChord(1) * 6 = 6 beats
+    const raw68 = JSON.stringify({
+      title: 'Hino 6/8',
+      key: 'C',
+      bpm: 66,
+      timeSignature: '6/8',
+      sections: [{ name: 'Intro', type: 'intro', barsPerChord: 1, chords: ['C', 'G/B:3', 'Am7:3'] }],
+    });
+    const res68 = parseLiveSongJson(raw68);
+    assert.equal(res68.error, undefined);
+    assert.deepEqual(res68.song?.sections[0].chords, [
+      { chord: 'C', beats: 6 },
+      { chord: 'G/B', beats: 3 },
+      { chord: 'Am7', beats: 3 },
+    ]);
+
+    // Round-trip via formatLiveSongJson preserves exact normalized chords & beats
+    const reparsed = parseLiveSongJson(formatLiveSongJson(res44.song));
+    assert.equal(reparsed.error, undefined);
+    assert.deepEqual(reparsed.song?.sections[0].chords, res44.song.sections[0].chords);
+  });
+
+  it('rejects non-positive or malformed beats in both object and shorthand formats', () => {
+    const cases = [
+      JSON.stringify({
+        title: 'Bad 0',
+        sections: [{ name: 'Intro', chords: [{ chord: 'D', beats: 0 }] }],
+      }),
+      JSON.stringify({
+        title: 'Bad Neg',
+        sections: [{ name: 'Intro', chords: [{ chord: 'D', beats: -2 }] }],
+      }),
+      JSON.stringify({
+        title: 'Bad Shorthand 0',
+        sections: [{ name: 'Intro', chords: ['D:0'] }],
+      }),
+      JSON.stringify({
+        title: 'Bad Shorthand Text',
+        sections: [{ name: 'Intro', chords: ['D:dos'] }],
+      }),
+      JSON.stringify({
+        title: 'Bad Empty Chord',
+        sections: [{ name: 'Intro', chords: [{ chord: '  ', beats: 2 }] }],
+      }),
+    ];
+
+    for (const bad of cases) {
+      const res = parseLiveSongJson(bad);
+      assert.equal(res.song, undefined);
+      assert.ok(res.error && res.error.length > 0, `Expected validation error for ${bad}`);
+    }
+  });
+
+  it('caps temporary pad attack to <= 30% of real chord duration when beats <= 2 without altering long chords', () => {
+    // At 72 BPM, 1 beat = 0.8333s, 2 beats = 1.6667s -> 30% cap = 0.5s
+    const beatDur = 60 / 72;
+    const twoBeatDur = beatDur * 2;
+    const oneBeatDur = beatDur * 1;
+    const fourBeatDur = beatDur * 4;
+
+    // User has slow pad attack = 2.8s
+    const short2Attack = computeAdaptiveAttackSec(2.8, 2, twoBeatDur);
+    assert.ok(short2Attack <= twoBeatDur * 0.3 + 0.0001);
+    assert.ok(Math.abs(short2Attack - twoBeatDur * 0.3) < 0.001);
+
+    const short1Attack = computeAdaptiveAttackSec(2.8, 1, oneBeatDur);
+    assert.ok(short1Attack <= oneBeatDur * 0.3 + 0.0001);
+
+    // If user already has fast attack (0.04s), keep 0.04s
+    assert.equal(computeAdaptiveAttackSec(0.04, 2, twoBeatDur), 0.04);
+
+    // Longer chord (4 beats = 3.333s) uses normal 65% ceiling (not 30%)
+    const long4Attack = computeAdaptiveAttackSec(1.8, 4, fourBeatDur);
+    assert.equal(long4Attack, 1.8);
+
+    // Adaptive release keeps short passing chords clear while leaving long chords untouched
+    const shortRelease = computeAdaptiveReleaseSec(6.0, 2, twoBeatDur);
+    assert.ok(shortRelease <= twoBeatDur * 0.9 + 0.001);
+    assert.equal(computeAdaptiveReleaseSec(6.0, 4, fourBeatDur), 6.0);
+  });
+
+  it('computes exact pulse cell counts matching the sounding chord beats (1-2 for 2t, 1-2-3-4 for 4t)', () => {
+    const m2a = computeDisplayBeatMetrics(2, 4, 0.2);
+    assert.equal(m2a.displayBeatCount, 2);
+    assert.equal(m2a.displayBeatIndex, 1);
+
+    const m2b = computeDisplayBeatMetrics(2, 4, 1.3);
+    assert.equal(m2b.displayBeatCount, 2);
+    assert.equal(m2b.displayBeatIndex, 2);
+
+    const m1 = computeDisplayBeatMetrics(1, 4, 0.5);
+    assert.equal(m1.displayBeatCount, 1);
+    assert.equal(m1.displayBeatIndex, 1);
+
+    const m4 = computeDisplayBeatMetrics(4, 4, 2.5);
+    assert.equal(m4.displayBeatCount, 4);
+    assert.equal(m4.displayBeatIndex, 3);
+
+    const m6In68 = computeDisplayBeatMetrics(6, 6, 4.1);
+    assert.equal(m6In68.displayBeatCount, 6);
+    assert.equal(m6In68.displayBeatIndex, 5);
+
+    const m8In44 = computeDisplayBeatMetrics(8, 4, 5.1);
+    assert.equal(m8In44.displayBeatCount, 4);
+    assert.equal(m8In44.displayBeatIndex, 2);
+    assert.equal(m8In44.beatInChord, 6);
+  });
+
+  it('tracks real summed beats accurately through beat-based sequence recording finalization', () => {
+    // Section with Cadd9(4t), G(4t), D(2t), Em7(2t) = 12 real beats
+    let status = createInitialRecordingStatus(1.5);
+    status = transitionStartSequenceRecording(status, 0, 4, 12, 0);
+    assert.equal(status.totalBeats, 12);
+    assert.equal(status.completedBeats, 0);
+
+    status = transitionRequestStopSequence(status, 1, 4, 12, 4);
+    assert.equal(status.phase, 'FINISHING_SEQUENCE');
+
+    // Finish G (4t) -> enter D (2t)
+    let res = advanceSequenceRecorderOnChordBoundary(status, 1, 2, 4, false, 4, 12);
+    assert.equal(res.shouldFinalizeNow, false);
+    assert.equal(res.nextStatus.completedBeats, 8);
+
+    // Finish D (2t) -> enter Em7 (2t)
+    res = advanceSequenceRecorderOnChordBoundary(res.nextStatus, 2, 3, 4, false, 2, 12);
+    assert.equal(res.shouldFinalizeNow, false);
+    assert.equal(res.nextStatus.completedBeats, 10);
+
+    // Finish Em7 (2t) -> wrap to 0 => finalize right at beat 12/12!
+    res = advanceSequenceRecorderOnChordBoundary(res.nextStatus, 3, 0, 4, false, 2, 12);
+    assert.equal(res.shouldFinalizeNow, true);
+    assert.equal(res.nextStatus.completedBeats, 12);
   });
 });
 

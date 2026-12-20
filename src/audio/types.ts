@@ -116,11 +116,19 @@ export interface CustomSoundPatch {
 
 export type SectionType = 'intro' | 'verse' | 'chorus' | 'bridge' | 'outro';
 
+export interface LiveChordEntry {
+  chord: string;
+  /** Exact chord duration in musical beats (e.g. 1, 2, 3, 4, 8) */
+  beats: number;
+}
+
+export type RawLiveChordInput = string | { chord: string; beats?: number };
+
 export interface LiveSongSection {
   name: string;
   type: SectionType;
   barsPerChord: number;
-  chords: string[];
+  chords: LiveChordEntry[];
 }
 
 export interface LiveSong {
@@ -141,6 +149,9 @@ export interface RecordingStatus {
   totalChordSteps: number;
   elapsedSec: number;
   reverbTailSec: number;
+  /** Optional real beat totals for beat-accurate sequence recording */
+  completedBeats?: number;
+  totalBeats?: number;
 }
 
 export type RootNote =

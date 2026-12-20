@@ -15,6 +15,12 @@ import {
 import type { LiveStageTelemetry } from '../audio/AmbientAudioEngine';
 import {
   EXAMPLE_LIVE_SONG,
+  formatBeatCount,
+  formatBeatsLabel,
+  formatLiveSongJson,
+  formatSectionChordsPreview,
+  getSectionDefaultBeats,
+  getSectionTotalBeats,
   normalizeKeyToRootNote,
   parseLiveSongJson,
 } from '../audio/chordsParser';
@@ -123,6 +129,17 @@ const LPF_MAX_HZ = 20000;
 const HPF_MIN_HZ = 20;
 const HPF_MAX_HZ = 2000;
 
+const PULSE_GRID_COLS: Record<number, string> = {
+  1: 'grid-cols-1',
+  2: 'grid-cols-2',
+  3: 'grid-cols-3',
+  4: 'grid-cols-4',
+  5: 'grid-cols-5',
+  6: 'grid-cols-6',
+  7: 'grid-cols-7',
+  8: 'grid-cols-8',
+};
+
 function formatSignedDb(db: number): string {
   const sign = db > 0.05 ? '+' : '';
   return `${sign}${db.toFixed(1)} dB`;
@@ -169,17 +186,24 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
   onResetChannel,
 }) => {
   const [openDrawer, setOpenDrawer] = useState<'none' | 'json' | 'mixer'>('none');
-  const [jsonDraft, setJsonDraft] = useState<string>(() => JSON.stringify(song, null, 2));
+  const [jsonDraft, setJsonDraft] = useState<string>(() => formatLiveSongJson(song));
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [jsonSuccess, setJsonSuccess] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // Keep JSON editor synchronized when key or BPM changes live
+  // Keep JSON editor synchronized when key, BPM, or song changes live
   useEffect(() => {
-    setJsonDraft(JSON.stringify(song, null, 2));
+    setJsonDraft(formatLiveSongJson(song));
   }, [song]);
 
-  const beats = Array.from({ length: telemetry.beatsPerBar }, (_, i) => i + 1);
+  const pulseCount = Math.max(1, Math.min(8, telemetry.displayBeatCount || telemetry.beatsPerBar));
+  const beats = Array.from({ length: pulseCount }, (_, i) => i + 1);
+  const pulseGridClass = PULSE_GRID_COLS[pulseCount] ?? 'grid-cols-4';
+  const isCurrentCustomBeats =
+    !baseActive && Math.abs(telemetry.chordBeats - telemetry.sectionDefaultBeats) > 0.001;
+  const isNextCustomBeats =
+    !baseActive && Math.abs(telemetry.nextChordBeats - telemetry.nextSectionDefaultBeats) > 0.001;
+  const isSplitBarChord = !baseActive && telemetry.chordBeats < telemetry.beatsPerBar - 0.001;
   const smoothStopSec = state.master.smoothStopSec ?? 2.5;
   const lowPassHz = state.master.lowPassHz ?? 18000;
   const highPassHz = state.master.highPassHz ?? 24;
@@ -195,15 +219,15 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
     }
     setJsonError(null);
     onLoadSong(parsed);
-    setJsonSuccess(`Canción "${parsed.title}" cargada (${parsed.key} · ${parsed.bpm} BPM).`);
+    setJsonSuccess(`Canción "${parsed.title}" cargada (${parsed.key} · ${parsed.bpm} BPM · ${parsed.timeSignature}).`);
   };
 
   const handleLoadExample = () => {
-    const formatted = JSON.stringify(EXAMPLE_LIVE_SONG, null, 2);
+    const formatted = formatLiveSongJson(EXAMPLE_LIVE_SONG);
     setJsonDraft(formatted);
     setJsonError(null);
     onLoadSong(EXAMPLE_LIVE_SONG);
-    setJsonSuccess('Canción de ejemplo cargada.');
+    setJsonSuccess('Canción de ejemplo cargada (incluye compases divididos en Coro y Puente).');
   };
 
   const handleUploadJsonFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -353,9 +377,19 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
           {/* Giant Stage-Legible Current & Next Chord */}
           <div className="grid grid-cols-1 sm:grid-cols-12 gap-4 items-end">
             <div className="sm:col-span-7 space-y-1">
-              <p className="text-xs font-medium text-[#8F98AE]">
-                {baseActive ? 'Modo BASE activo (Pedal de Tónica)' : 'Acorde Actual'}
-              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                <p className="text-xs font-medium text-[#8F98AE]">
+                  {baseActive ? 'Modo BASE activo (Pedal de Tónica)' : 'Acorde Actual'}
+                </p>
+                {isCurrentCustomBeats && (
+                  <span
+                    data-testid="live-current-chord-beats-badge"
+                    className="px-1.5 py-0.5 rounded bg-[#231E14] border border-[#E5A94C]/60 font-mono text-[11px] font-semibold text-[#F6CE82]"
+                  >
+                    {formatBeatsLabel(telemetry.chordBeats)}
+                  </span>
+                )}
+              </div>
               <div
                 data-testid="live-current-chord"
                 className={`font-display text-5xl md:text-7xl font-bold tracking-tight leading-none ${
@@ -366,14 +400,26 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
               </div>
               {!baseActive && (
                 <p data-testid="live-bar-readout" className="font-mono text-xs text-[#9AA3B8] pt-1">
-                  Compás {telemetry.barInChord} de {telemetry.barsPerChord} · Acorde{' '}
-                  {telemetry.chordIndex + 1}/{telemetry.totalChordsInSection}
+                  {isSplitBarChord
+                    ? `Compás dividido · Tiempo ${telemetry.beatInChord} de ${formatBeatCount(telemetry.chordBeats)}`
+                    : `Compás ${telemetry.barInChord} de ${telemetry.barsPerChord}`}{' '}
+                  · Acorde {telemetry.chordIndex + 1}/{telemetry.totalChordsInSection}
                 </p>
               )}
             </div>
 
             <div className="sm:col-span-5 sm:text-right space-y-1 sm:border-l sm:border-[#1D2332] sm:pl-5">
-              <p className="text-xs font-medium text-[#8F98AE]">Siguiente</p>
+              <div className="flex flex-wrap items-center sm:justify-end gap-2">
+                <p className="text-xs font-medium text-[#8F98AE]">Siguiente</p>
+                {isNextCustomBeats && (
+                  <span
+                    data-testid="live-next-chord-beats-badge"
+                    className="px-1.5 py-0.5 rounded bg-[#142029] border border-[#42B8D8]/55 font-mono text-[11px] font-semibold text-[#89DDF2]"
+                  >
+                    {formatBeatsLabel(telemetry.nextChordBeats)}
+                  </span>
+                )}
+              </div>
               <div
                 data-testid="live-next-chord"
                 className="font-display text-3xl md:text-4xl font-semibold text-[#E5A94C] leading-tight"
@@ -388,15 +434,19 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
             </div>
           </div>
 
-          {/* 4-Beat Visual Progress Bar (1 - 2 - 3 - 4) */}
-          <div className="pt-1">
-            <div className="grid grid-cols-4 gap-2">
+          {/* Dynamic Beat Pulse Bar matching exact beats of the sounding chord (e.g. 1-2 for 2t, 1-2-3-4 for 4t) */}
+          <div className="pt-1 space-y-2">
+            <div
+              data-testid="live-beat-cells"
+              className={`grid ${pulseGridClass} gap-2`}
+            >
               {beats.map((b) => {
-                const isCurrentBeat = isPlaying && telemetry.beatInBar === b;
-                const isPassed = isPlaying && telemetry.beatInBar > b;
+                const isCurrentBeat = isPlaying && telemetry.displayBeatIndex === b;
+                const isPassed = isPlaying && telemetry.displayBeatIndex > b;
                 return (
                   <div
                     key={b}
+                    data-testid={`live-beat-cell-${b}`}
                     className={`h-10 rounded-md border flex items-center justify-center font-mono text-sm font-semibold transition-colors ${
                       isCurrentBeat
                         ? b === 1
@@ -411,6 +461,19 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
                   </div>
                 );
               })}
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <progress
+                aria-label="Progreso de tiempos del acorde actual"
+                value={isPlaying ? Math.round(telemetry.chordProgress * 100) : 0}
+                max={100}
+                className="w-full h-1.5 appearance-none rounded-full overflow-hidden bg-[#141925] [&::-webkit-progress-bar]:bg-[#141925] [&::-webkit-progress-bar]:rounded-full [&::-webkit-progress-value]:bg-[#E5A94C] [&::-webkit-progress-value]:rounded-full [&::-moz-progress-bar]:bg-[#E5A94C] [&::-moz-progress-bar]:rounded-full"
+              />
+              <span className="font-mono text-[11px] text-[#7E879E] whitespace-nowrap shrink-0">
+                {baseActive
+                  ? `${telemetry.beatInBar}/${telemetry.beatsPerBar}t`
+                  : `${telemetry.beatInChord}/${formatBeatCount(telemetry.chordBeats)}t`}
+              </span>
             </div>
           </div>
         </div>
@@ -737,6 +800,9 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
             const palette = SECTION_STYLE[sec.type] ?? SECTION_STYLE.verse;
             const isActive = !baseActive && telemetry.sectionIndex === idx;
             const isQueued = telemetry.queuedSectionIndex === idx;
+            const defBeats = getSectionDefaultBeats(sec, song.timeSignature);
+            const hasMixedBeats = sec.chords.some((c) => Math.abs(c.beats - defBeats) > 0.001);
+            const totalBeats = getSectionTotalBeats(sec);
 
             return (
               <button
@@ -756,12 +822,14 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
                   ) : isActive ? (
                     <span className="font-semibold">Activa</span>
                   ) : (
-                    <span className="opacity-65">{sec.barsPerChord}c/ac</span>
+                    <span className="opacity-65">
+                      {hasMixedBeats ? `${formatBeatCount(totalBeats)}t` : `${sec.barsPerChord}c/ac`}
+                    </span>
                   )}
                 </div>
                 <p className="font-display text-lg font-semibold mt-1 truncate">{sec.name}</p>
                 <p className="font-mono text-xs opacity-80 truncate mt-1">
-                  {sec.chords.join(' · ')}
+                  {formatSectionChordsPreview(sec, song.timeSignature)}
                 </p>
               </button>
             );
@@ -835,7 +903,7 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
                 Editor JSON de Canción en Vivo
               </h3>
               <p className="text-xs text-[#8D96AC]">
-                Soporta acordes mayores, menores (m), sus2/sus4, 7/maj7/m7, add9 y bajos invertidos (D/F#, G/B) con voice leading
+                Soporta acordes con voice leading (m, sus2/sus4, 7/maj7, add9, bajos D/F#) y duración individual en tiempos (beats) para compases divididos
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
@@ -863,6 +931,28 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
                 className="hidden"
                 aria-label="Subir archivo JSON de canción en vivo"
               />
+            </div>
+          </div>
+
+          <div
+            data-testid="live-json-format-help"
+            className="grid grid-cols-1 md:grid-cols-3 gap-2 p-3 rounded-md bg-[#0B0E14] border border-[#1E2535] text-xs"
+          >
+            <div>
+              <p className="text-[11px] font-medium text-[#8F98AE]">1. Estándar de sección</p>
+              <code className="font-mono text-[#E6E9F0]">&quot;Em&quot;</code>
+              <span className="text-[11px] text-[#788299] ml-1.5">(barsPerChord × compás)</span>
+            </div>
+            <div>
+              <p className="text-[11px] font-medium text-[#8F98AE]">2. Objeto explícito (beats &gt; 0)</p>
+              <code className="font-mono text-[#F6CE82]">
+                {`{ "chord": "D", "beats": 2 }`}
+              </code>
+            </div>
+            <div>
+              <p className="text-[11px] font-medium text-[#8F98AE]">3. Atajo rápido de texto</p>
+              <code className="font-mono text-[#89DDF2]">&quot;D:2&quot;</code>
+              <span className="text-[11px] text-[#788299] ml-1.5">(4/4=4t, 3/4=3t, 6/8=6t)</span>
             </div>
           </div>
 

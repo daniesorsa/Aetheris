@@ -1,4 +1,11 @@
-import type { BaseQuality, LiveSong, LiveSongSection, RootNote, SectionType } from './types';
+import type {
+  BaseQuality,
+  LiveChordEntry,
+  LiveSong,
+  LiveSongSection,
+  RootNote,
+  SectionType,
+} from './types';
 
 const NOTE_TO_SEMITONE: Record<string, number> = {
   C: 0,
@@ -58,31 +65,54 @@ export const EXAMPLE_LIVE_SONG: LiveSong = {
       name: 'Intro',
       type: 'intro',
       barsPerChord: 2,
-      chords: ['G', 'D/F#', 'Em7', 'Cadd9'],
+      chords: [
+        { chord: 'G', beats: 8 },
+        { chord: 'D/F#', beats: 8 },
+        { chord: 'Em7', beats: 8 },
+        { chord: 'Cadd9', beats: 8 },
+      ],
     },
     {
       name: 'Verso 1',
       type: 'verse',
       barsPerChord: 2,
-      chords: ['G', 'Em7', 'Cadd9', 'D'],
+      chords: [
+        { chord: 'G', beats: 8 },
+        { chord: 'Em7', beats: 8 },
+        { chord: 'Cadd9', beats: 8 },
+        { chord: 'D', beats: 8 },
+      ],
     },
     {
       name: 'Coro',
       type: 'chorus',
       barsPerChord: 1,
-      chords: ['Cadd9', 'G', 'D', 'Em7'],
+      chords: [
+        { chord: 'Cadd9', beats: 4 },
+        { chord: 'G', beats: 4 },
+        { chord: 'D', beats: 2 },
+        { chord: 'Em7', beats: 2 },
+      ],
     },
     {
       name: 'Puente',
       type: 'bridge',
       barsPerChord: 2,
-      chords: ['Cadd9', 'D', 'Em7', 'G/B'],
+      chords: [
+        { chord: 'Cadd9', beats: 8 },
+        { chord: 'D', beats: 4 },
+        { chord: 'Em7', beats: 2 },
+        { chord: 'G/B', beats: 2 },
+      ],
     },
     {
       name: 'Salida',
       type: 'outro',
       barsPerChord: 4,
-      chords: ['Cadd9', 'G'],
+      chords: [
+        { chord: 'Cadd9', beats: 16 },
+        { chord: 'G', beats: 16 },
+      ],
     },
   ],
 };
@@ -292,37 +322,185 @@ export function buildBaseDroneVoicing(
 
 const VALID_SECTION_TYPES = new Set<SectionType>(['intro', 'verse', 'chorus', 'bridge', 'outro']);
 
+export function getBeatsPerBar(timeSignature: string): number {
+  const num = parseInt(timeSignature.split('/')[0] ?? '4', 10);
+  if (!Number.isFinite(num) || num < 2 || num > 12) return 4;
+  return num;
+}
+
+export function getSectionDefaultBeats(
+  section: Pick<LiveSongSection, 'barsPerChord'>,
+  timeSignature: string,
+): number {
+  const beatsPerBar = getBeatsPerBar(timeSignature);
+  const bars = Number.isFinite(section.barsPerChord) && section.barsPerChord > 0 ? section.barsPerChord : 2;
+  return Number((bars * beatsPerBar).toFixed(4));
+}
+
+export function getSectionTotalBeats(section: LiveSongSection): number {
+  return section.chords.reduce((sum, entry) => sum + entry.beats, 0);
+}
+
+export function getSongTotalBeats(song: LiveSong): number {
+  return song.sections.reduce((sum, sec) => sum + getSectionTotalBeats(sec), 0);
+}
+
+export function formatBeatCount(beats: number): string {
+  const rounded = Number(beats.toFixed(2));
+  return Number.isInteger(rounded) ? String(rounded) : String(rounded);
+}
+
+export function formatBeatsLabel(beats: number): string {
+  const numStr = formatBeatCount(beats);
+  return numStr === '1' ? '1 tiempo' : `${numStr} tiempos`;
+}
+
+export function parseLiveChordEntry(
+  raw: unknown,
+  defaultBeats: number,
+  sectionLabel: string,
+  chordIndex: number,
+): { entry?: LiveChordEntry; error?: string } {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      return {
+        error: `Acorde #${chordIndex + 1} vacío en la sección "${sectionLabel}".`,
+      };
+    }
+
+    const colonIdx = trimmed.indexOf(':');
+    if (colonIdx !== -1) {
+      const chordPart = trimmed.slice(0, colonIdx).trim();
+      const beatsPart = trimmed.slice(colonIdx + 1).trim();
+      if (!chordPart) {
+        return {
+          error: `Falta el nombre del acorde antes de ":" en "${trimmed}" (sección "${sectionLabel}").`,
+        };
+      }
+      const parsedBeats = Number(beatsPart);
+      if (!beatsPart || !Number.isFinite(parsedBeats) || parsedBeats <= 0 || parsedBeats > 64) {
+        return {
+          error: `Duración inválida en "${trimmed}" (sección "${sectionLabel}"): los tiempos (beats) deben ser un número positivo (ej. "D:2").`,
+        };
+      }
+      return { entry: { chord: chordPart, beats: Number(parsedBeats.toFixed(4)) } };
+    }
+
+    return { entry: { chord: trimmed, beats: defaultBeats } };
+  }
+
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as { chord?: unknown; beats?: unknown };
+    if (typeof obj.chord !== 'string' || !obj.chord.trim()) {
+      return {
+        error: `El acorde #${chordIndex + 1} en "${sectionLabel}" debe incluir una propiedad "chord" válida.`,
+      };
+    }
+
+    if (obj.beats === undefined) {
+      return parseLiveChordEntry(obj.chord, defaultBeats, sectionLabel, chordIndex);
+    }
+
+    const parsedBeats = typeof obj.beats === 'number' ? obj.beats : Number(obj.beats);
+    if (
+      typeof obj.beats === 'boolean' ||
+      obj.beats === null ||
+      obj.beats === '' ||
+      !Number.isFinite(parsedBeats) ||
+      parsedBeats <= 0 ||
+      parsedBeats > 64
+    ) {
+      return {
+        error: `Duración inválida en acorde "${obj.chord.trim()}" (sección "${sectionLabel}"): "beats" debe ser un número positivo mayor a 0.`,
+      };
+    }
+
+    return {
+      entry: {
+        chord: obj.chord.trim(),
+        beats: Number(parsedBeats.toFixed(4)),
+      },
+    };
+  }
+
+  return {
+    error: `El acorde #${chordIndex + 1} en "${sectionLabel}" debe ser texto ("Em", "D:2") u objeto ({ "chord": "D", "beats": 2 }).`,
+  };
+}
+
 /**
- * Parses and validates a Live Song JSON string against the exact Worship Live contract.
+ * Parses and validates a Live Song JSON string against the extended Worship Live contract.
+ * Accepts 3 interchangeable chord formats per element:
+ *   1) Simple string: "Em" -> barsPerChord * beatsPerBar
+ *   2) Explicit object: { "chord": "D", "beats": 2 }
+ *   3) Quick shorthand: "D:2"
+ * Normalizes all chords internally to `{ chord: string, beats: number }`.
  */
 export function parseLiveSongJson(rawJson: string): { song?: LiveSong; error?: string } {
   try {
-    const parsed = JSON.parse(rawJson) as Partial<LiveSong>;
-    if (!parsed || typeof parsed !== 'object') {
+    const parsed = JSON.parse(rawJson) as {
+      title?: unknown;
+      key?: unknown;
+      bpm?: unknown;
+      timeSignature?: unknown;
+      sections?: unknown;
+    };
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
       return { error: 'El JSON debe ser un objeto con título, tonalidad, BPM y secciones.' };
     }
     if (!Array.isArray(parsed.sections) || parsed.sections.length === 0) {
       return { error: 'La canción debe incluir al menos una sección en "sections".' };
     }
 
+    const timeSignature =
+      typeof parsed.timeSignature === 'string' && parsed.timeSignature.includes('/')
+        ? parsed.timeSignature.trim()
+        : '4/4';
+    const beatsPerBar = getBeatsPerBar(timeSignature);
+
     const sections: LiveSongSection[] = [];
     for (let i = 0; i < parsed.sections.length; i++) {
-      const s = parsed.sections[i];
-      if (!s || typeof s !== 'object') {
+      const s = parsed.sections[i] as {
+        name?: unknown;
+        type?: unknown;
+        barsPerChord?: unknown;
+        chords?: unknown;
+      };
+      if (!s || typeof s !== 'object' || Array.isArray(s)) {
         return { error: `La sección #${i + 1} no tiene un formato válido.` };
       }
-      const chords = Array.isArray(s.chords)
-        ? s.chords.map((c) => String(c).trim()).filter(Boolean)
-        : [];
-      if (chords.length === 0) {
-        return { error: `La sección "${s.name || i + 1}" no tiene acordes.` };
+      const sectionName = String(s.name || `Sección ${i + 1}`).trim();
+
+      if (s.barsPerChord !== undefined) {
+        const rawBars = Number(s.barsPerChord);
+        if (!Number.isFinite(rawBars) || rawBars <= 0 || rawBars > 16) {
+          return {
+            error: `Valor inválido de "barsPerChord" en "${sectionName}": debe ser un número positivo.`,
+          };
+        }
       }
+      const barsPerChord = Math.max(0.25, Math.min(16, Number(s.barsPerChord) || 2));
+      const defaultBeats = Number((barsPerChord * beatsPerBar).toFixed(4));
+
+      if (!Array.isArray(s.chords) || s.chords.length === 0) {
+        return { error: `La sección "${sectionName}" no tiene acordes.` };
+      }
+
+      const chords: LiveChordEntry[] = [];
+      for (let cIdx = 0; cIdx < s.chords.length; cIdx++) {
+        const res = parseLiveChordEntry(s.chords[cIdx], defaultBeats, sectionName, cIdx);
+        if (res.error || !res.entry) {
+          return { error: res.error ?? `Acorde inválido en "${sectionName}".` };
+        }
+        chords.push(res.entry);
+      }
+
       const rawType = String(s.type ?? 'verse').toLowerCase() as SectionType;
       const type: SectionType = VALID_SECTION_TYPES.has(rawType) ? rawType : 'verse';
-      const barsPerChord = Math.max(0.5, Math.min(16, Number(s.barsPerChord) || 2));
 
       sections.push({
-        name: String(s.name || `Sección ${i + 1}`).trim(),
+        name: sectionName,
         type,
         barsPerChord,
         chords,
@@ -330,9 +508,6 @@ export function parseLiveSongJson(rawJson: string): { song?: LiveSong; error?: s
     }
 
     const bpm = Math.max(40, Math.min(160, Math.round(Number(parsed.bpm) || 72)));
-    const timeSignature = typeof parsed.timeSignature === 'string' && parsed.timeSignature.includes('/')
-      ? parsed.timeSignature.trim()
-      : '4/4';
 
     return {
       song: {
@@ -350,10 +525,48 @@ export function parseLiveSongJson(rawJson: string): { song?: LiveSong; error?: s
   }
 }
 
-export function getBeatsPerBar(timeSignature: string): number {
-  const num = parseInt(timeSignature.split('/')[0] ?? '4', 10);
-  if (!Number.isFinite(num) || num < 2 || num > 12) return 4;
-  return num;
+/**
+ * Formats a normalized LiveSong into clean, human-readable JSON for the editor:
+ * chords matching the section default stay concise strings ("G"), while custom-beat
+ * chords serialize explicitly as `{ "chord": "D", "beats": 2 }`.
+ */
+export function formatLiveSongJson(song: LiveSong): string {
+  const serializable = {
+    title: song.title,
+    key: song.key,
+    bpm: song.bpm,
+    timeSignature: song.timeSignature,
+    sections: song.sections.map((sec) => {
+      const defBeats = getSectionDefaultBeats(sec, song.timeSignature);
+      return {
+        name: sec.name,
+        type: sec.type,
+        barsPerChord: sec.barsPerChord,
+        chords: sec.chords.map((c) =>
+          Math.abs(c.beats - defBeats) < 0.001 ? c.chord : { chord: c.chord, beats: c.beats },
+        ),
+      };
+    }),
+  };
+  return JSON.stringify(serializable, null, 2);
+}
+
+/**
+ * Formats a section's chord progression concisely for stage launcher cards,
+ * showing `:N` suffixes only on chords that deviate from the section default duration.
+ */
+export function formatSectionChordsPreview(
+  section: LiveSongSection,
+  timeSignature: string,
+): string {
+  const defBeats = getSectionDefaultBeats(section, timeSignature);
+  return section.chords
+    .map((c) =>
+      Math.abs(c.beats - defBeats) < 0.001
+        ? c.chord
+        : `${c.chord}:${formatBeatCount(c.beats)}`,
+    )
+    .join(' · ');
 }
 
 const FLAT_ROOTS: readonly string[] = [
@@ -417,7 +630,8 @@ export function transposeChordSymbol(
 }
 
 /**
- * Transposes an entire LiveSong (key + every section chord + slash basses) to `targetKey`.
+ * Transposes an entire LiveSong (key + every section chord + slash basses) to `targetKey`
+ * while strictly preserving each chord's per-chord beat duration.
  */
 export function transposeLiveSong(song: LiveSong, targetKey: RootNote): LiveSong {
   const currentRoot = normalizeKeyToRootNote(song.key);
@@ -433,7 +647,10 @@ export function transposeLiveSong(song: LiveSong, targetKey: RootNote): LiveSong
     key: targetKey,
     sections: song.sections.map((sec) => ({
       ...sec,
-      chords: sec.chords.map((c) => transposeChordSymbol(c, delta, useFlats)),
+      chords: sec.chords.map((c) => ({
+        chord: transposeChordSymbol(c.chord, delta, useFlats),
+        beats: c.beats,
+      })),
     })),
   };
 }
