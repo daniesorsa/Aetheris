@@ -1,0 +1,32 @@
+{
+  "title": "Adoración Íntima",
+  "key": "E",
+  "bpm": 60,
+  "timeSignature": "3/4",
+  "sections": [
+    {
+      "name": "Intro",
+      "type": "intro",
+      "barsPerChord": 2,
+      "chords": ["E", "Aadd9", "C#m7", "Bsus4"]
+    },
+    {
+      "name": "Verso",
+      "type": "verse",
+      "barsPerChord": 2,
+      "chords": ["E", "B/D#", "C#m7", "Aadd9"]
+    },
+    {
+      "name": "Coro",
+      "type": "chorus",
+      "barsPerChord": 2,
+      "chords": ["Aadd9", "E", "Bsus4", "C#m7"]
+    },
+    {
+      "name": "Salida",
+      "type": "outro",
+      "barsPerChord": 4,
+      "chords": ["Aadd9", "E"]
+    }
+  ]
+}

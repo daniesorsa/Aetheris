@@ -1,0 +1,43 @@
+{
+  "title": "Cielo Abierto",
+  "key": "A",
+  "bpm": 74,
+  "timeSignature": "4/4",
+  "sections": [
+    {
+      "name": "Intro",
+      "type": "intro",
+      "barsPerChord": 2,
+      "chords": ["A", "E/G#", "F#m7", "Dadd9"]
+    },
+    {
+      "name": "Verso",
+      "type": "verse",
+      "barsPerChord": 2,
+      "chords": ["A", "Dadd9", "F#m7", "E"]
+    },
+    {
+      "name": "Coro",
+      "type": "chorus",
+      "barsPerChord": 1,
+      "chords": [
+        "Dadd9",
+        "A",
+        { "chord": "E", "beats": 2 },
+        { "chord": "F#m7", "beats": 2 }
+      ]
+    },
+    {
+      "name": "Puente",
+      "type": "bridge",
+      "barsPerChord": 1,
+      "chords": ["Dadd9", "E", "F#m7", "A/C#"]
+    },
+    {
+      "name": "Salida",
+      "type": "outro",
+      "barsPerChord": 4,
+      "chords": ["Dadd9", "A"]
+    }
+  ]
+}

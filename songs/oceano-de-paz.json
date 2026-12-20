@@ -1,0 +1,43 @@
+{
+  "title": "Océano de Paz",
+  "key": "D",
+  "bpm": 64,
+  "timeSignature": "6/8",
+  "sections": [
+    {
+      "name": "Intro",
+      "type": "intro",
+      "barsPerChord": 1,
+      "chords": ["Bm7", "A/C#", "D", "Gmaj7"]
+    },
+    {
+      "name": "Verso",
+      "type": "verse",
+      "barsPerChord": 1,
+      "chords": ["Bm7", "G", "D", "Asus4"]
+    },
+    {
+      "name": "Coro",
+      "type": "chorus",
+      "barsPerChord": 1,
+      "chords": [
+        "G",
+        "D",
+        { "chord": "A", "beats": 3 },
+        { "chord": "Bm7", "beats": 3 }
+      ]
+    },
+    {
+      "name": "Puente",
+      "type": "bridge",
+      "barsPerChord": 1,
+      "chords": ["G", "D", "A", "Bm7"]
+    },
+    {
+      "name": "Ministración",
+      "type": "outro",
+      "barsPerChord": 2,
+      "chords": ["Gmaj7", "D"]
+    }
+  ]
+}

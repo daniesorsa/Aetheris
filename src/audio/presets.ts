@@ -213,6 +213,12 @@ export function createInitialStudioState(): StudioState {
         midDb: 0,
         highDb: 0,
       },
+      chordBlend: {
+        enabled: false,
+        decaySec: 3.5,
+        transitionTimeSec: 2.0,
+        blendPercent: 65,
+      },
       limiterThreshold: -6,
       fadeInSec: 4,
       fadeOutSec: 6,

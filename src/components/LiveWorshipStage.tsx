@@ -8,6 +8,7 @@ import {
   Radio,
   Repeat,
   RotateCcw,
+  Save,
   Sliders,
   Square,
   Upload,
@@ -29,6 +30,7 @@ import { ROOT_NOTES } from '../audio/harmony';
 import { LIVE_PAD_PRESETS } from '../audio/livePadPresets';
 import type {
   BaseQuality,
+  ChordBlendParams,
   CustomSoundPatch,
   LivePadPresetId,
   LiveSong,
@@ -36,16 +38,19 @@ import type {
   RecordingStatus,
   RootNote,
   SectionType,
+  SongLibraryItem,
   SonicRole,
   StudioState,
   WorldChannelState,
   WorldId,
 } from '../audio/types';
+import { ChordBlendPanel } from './ChordBlendPanel';
 import { DualRecordingBar } from './DualRecordingBar';
 import { InstrumentInspector } from './InstrumentInspector';
 import { MixerConsole } from './MixerConsole';
 import { PrecisionSlider } from './PrecisionSlider';
 import { RoleSelectorBar } from './RoleSelectorBar';
+import { SongLibraryPanel } from './SongLibraryPanel';
 
 interface LiveWorshipStageProps {
   state: StudioState;
@@ -84,8 +89,18 @@ interface LiveWorshipStageProps {
   onChangeMasterLowPassHz: (hz: number) => void;
   onChangeMasterHighPassHz: (hz: number) => void;
   onChangeMasterEq: (updater: (prev: MasterEqParams) => MasterEqParams) => void;
+  onChangeChordBlend: (updater: (prev: ChordBlendParams) => ChordBlendParams) => void;
   onChangeSmoothStopSec: (sec: number) => void;
   onResetChannel: () => void;
+  songLibrary: SongLibraryItem[];
+  activeSongId: string | null;
+  isLoadingSongs: boolean;
+  isSavingSong: boolean;
+  songsBackendAvailable: boolean;
+  onSelectLibrarySong: (item: SongLibraryItem) => void;
+  onSaveSongToFolder: (song: LiveSong, preferredId?: string) => Promise<void>;
+  onDeleteLibrarySong: (item: SongLibraryItem) => Promise<void>;
+  onRefreshSongs: () => void;
 }
 
 const SECTION_STYLE: Record<
@@ -182,8 +197,18 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
   onChangeMasterLowPassHz,
   onChangeMasterHighPassHz,
   onChangeMasterEq,
+  onChangeChordBlend,
   onChangeSmoothStopSec,
   onResetChannel,
+  songLibrary,
+  activeSongId,
+  isLoadingSongs,
+  isSavingSong,
+  songsBackendAvailable,
+  onSelectLibrarySong,
+  onSaveSongToFolder,
+  onDeleteLibrarySong,
+  onRefreshSongs,
 }) => {
   const [openDrawer, setOpenDrawer] = useState<'none' | 'json' | 'mixer'>('none');
   const [jsonDraft, setJsonDraft] = useState<string>(() => formatLiveSongJson(song));
@@ -220,6 +245,19 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
     setJsonError(null);
     onLoadSong(parsed);
     setJsonSuccess(`Canción "${parsed.title}" cargada (${parsed.key} · ${parsed.bpm} BPM · ${parsed.timeSignature}).`);
+  };
+
+  const handleSaveJsonToFolder = async () => {
+    const { song: parsed, error } = parseLiveSongJson(jsonDraft);
+    if (error || !parsed) {
+      setJsonError(error ?? 'JSON inválido');
+      setJsonSuccess(null);
+      return;
+    }
+    setJsonError(null);
+    onLoadSong(parsed);
+    await onSaveSongToFolder(parsed);
+    setJsonSuccess(`Canción "${parsed.title}" guardada en la carpeta /songs.`);
   };
 
   const handleLoadExample = () => {
@@ -711,6 +749,12 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
         </div>
       </div>
 
+      {/* 2B. Optional Smooth Chord Blend Effect (Decay, Transition Time, Blend %) */}
+      <ChordBlendPanel
+        chordBlend={state.master.chordBlend}
+        onChange={onChangeChordBlend}
+      />
+
       {/* 3. Specialized Live Pad Sound Bank (Órgano, Cuerdas, Sustractivo, Shimmer, Drone, Coro...) */}
       <div
         data-testid="live-pad-bank"
@@ -844,6 +888,20 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
         onToggleRole={onToggleRole}
       />
 
+      {/* 5B. Songs JSON Folder Browser & Search (/songs/*.json) */}
+      <SongLibraryPanel
+        songs={songLibrary}
+        activeSongId={activeSongId}
+        currentSong={song}
+        isLoading={isLoadingSongs}
+        isSaving={isSavingSong}
+        backendAvailable={songsBackendAvailable}
+        onSelectSong={onSelectLibrarySong}
+        onSaveCurrentSong={() => void onSaveSongToFolder(song)}
+        onDeleteSong={(item) => void onDeleteLibrarySong(item)}
+        onRefresh={onRefreshSongs}
+      />
+
       {/* 6. Collapsible Stage Drawers: JSON Editor & Live Mixer/Inspector */}
       <div className="flex flex-wrap items-center gap-2.5">
         <button
@@ -970,14 +1028,26 @@ export const LiveWorshipStage: React.FC<LiveWorshipStageProps> = ({
               {jsonError && <p role="alert" className="text-xs text-[#F5A8B5]">{jsonError}</p>}
               {jsonSuccess && <p role="status" className="text-xs text-[#9EE3C0]">{jsonSuccess}</p>}
             </div>
-            <button
-              type="button"
-              data-testid="apply-song-json-btn"
-              onClick={handleApplyJson}
-              className="px-4 py-2 rounded-md text-xs font-semibold bg-[#E5A94C] text-[#0A0C10] hover:bg-[#EEB964] transition-colors"
-            >
-              Aplicar JSON a la canción
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                data-testid="save-json-to-folder-btn"
+                disabled={isSavingSong}
+                onClick={() => void handleSaveJsonToFolder()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md text-xs font-semibold bg-[#12303D] border border-[#42B8D8] text-[#B8EFFC] hover:bg-[#163D4E] disabled:opacity-60 transition-colors"
+              >
+                <Save className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>{isSavingSong ? 'Guardando...' : 'Guardar en /songs'}</span>
+              </button>
+              <button
+                type="button"
+                data-testid="apply-song-json-btn"
+                onClick={handleApplyJson}
+                className="px-4 py-2 rounded-md text-xs font-semibold bg-[#E5A94C] text-[#0A0C10] hover:bg-[#EEB964] transition-colors"
+              >
+                Aplicar JSON a la canción
+              </button>
+            </div>
           </div>
         </div>
       )}

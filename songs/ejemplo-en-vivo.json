@@ -1,0 +1,48 @@
+{
+  "title": "Ejemplo en Vivo",
+  "key": "G",
+  "bpm": 72,
+  "timeSignature": "4/4",
+  "sections": [
+    {
+      "name": "Intro",
+      "type": "intro",
+      "barsPerChord": 2,
+      "chords": ["G", "D/F#", "Em7", "Cadd9"]
+    },
+    {
+      "name": "Verso 1",
+      "type": "verse",
+      "barsPerChord": 2,
+      "chords": ["G", "Em7", "Cadd9", "D"]
+    },
+    {
+      "name": "Coro",
+      "type": "chorus",
+      "barsPerChord": 1,
+      "chords": [
+        "Cadd9",
+        "G",
+        { "chord": "D", "beats": 2 },
+        { "chord": "Em7", "beats": 2 }
+      ]
+    },
+    {
+      "name": "Puente",
+      "type": "bridge",
+      "barsPerChord": 2,
+      "chords": [
+        "Cadd9",
+        { "chord": "D", "beats": 4 },
+        { "chord": "Em7", "beats": 2 },
+        { "chord": "G/B", "beats": 2 }
+      ]
+    },
+    {
+      "name": "Salida",
+      "type": "outro",
+      "barsPerChord": 4,
+      "chords": ["Cadd9", "G"]
+    }
+  ]
+}

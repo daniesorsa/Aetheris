@@ -1,0 +1,43 @@
+{
+  "title": "Gracia Sublime",
+  "key": "C",
+  "bpm": 68,
+  "timeSignature": "4/4",
+  "sections": [
+    {
+      "name": "Intro",
+      "type": "intro",
+      "barsPerChord": 2,
+      "chords": ["C", "Fmaj7", "Am7", "G"]
+    },
+    {
+      "name": "Verso",
+      "type": "verse",
+      "barsPerChord": 2,
+      "chords": ["C", "G/B", "Am7", "Fadd9"]
+    },
+    {
+      "name": "Coro",
+      "type": "chorus",
+      "barsPerChord": 1,
+      "chords": [
+        "Fadd9",
+        "C",
+        { "chord": "G", "beats": 2 },
+        { "chord": "Am7", "beats": 2 }
+      ]
+    },
+    {
+      "name": "Puente",
+      "type": "bridge",
+      "barsPerChord": 2,
+      "chords": ["Fmaj7", "G", "Am7", "C/E"]
+    },
+    {
+      "name": "Final",
+      "type": "outro",
+      "barsPerChord": 4,
+      "chords": ["Fmaj7", "C"]
+    }
+  ]
+}

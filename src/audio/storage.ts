@@ -56,6 +56,15 @@ export function normalizeStudioState(candidate: unknown): StudioState | null {
         ...(base.master.eq ?? { lowDb: 0, midDb: 0, highDb: 0 }),
         ...(raw.master.eq ?? {}),
       },
+      chordBlend: {
+        ...(base.master.chordBlend ?? {
+          enabled: false,
+          decaySec: 3.5,
+          transitionTimeSec: 2.0,
+          blendPercent: 65,
+        }),
+        ...(raw.master.chordBlend ?? {}),
+      },
     };
   }
   if (raw.roleEnabled) {

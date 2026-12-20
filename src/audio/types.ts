@@ -236,6 +236,25 @@ export interface MasterEqParams {
   highDb: number;
 }
 
+export interface ChordBlendParams {
+  /** false = cambios rígidos y estructurados; true = mezcla suave entre acordes */
+  enabled: boolean;
+  /** Tiempo de decay (s) de la cola del acorde anterior que se funde sobre el nuevo (0.5–10s) */
+  decaySec: number;
+  /** Tiempo de transición / crossfade (s) del acorde entrante (0.2–6s) */
+  transitionTimeSec: number;
+  /** Porcentaje del acorde anterior que se mezcla con el siguiente (0–100%) */
+  blendPercent: number;
+}
+
+export interface SongLibraryItem {
+  id: string;
+  fileName: string;
+  song: LiveSong;
+  source: 'folder' | 'local';
+  updatedAt?: string;
+}
+
 export interface MasterParams {
   volume: number;
   /** Global warmth (-1 dark/warm, 0 neutral, +1 airy/bright) */
@@ -246,6 +265,8 @@ export interface MasterParams {
   highPassHz?: number;
   /** Master 3-Band Equalizer (Low / Mid / High in dB) */
   eq?: MasterEqParams;
+  /** Optional smooth chord crossfade/blend effect (off by default for rigid structured changes) */
+  chordBlend?: ChordBlendParams;
   /** Anti-clipping compressor threshold in dB (-24 to -1) */
   limiterThreshold: number;
   /** Live & default Fade-In in seconds */

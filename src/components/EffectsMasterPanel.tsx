@@ -1,6 +1,8 @@
 import React from 'react';
+import { DEFAULT_CHORD_BLEND } from '../audio/chordBlend';
 import { computeDelaySeconds, formatDb, formatHz, formatTimeMsOrSec } from '../audio/dsp';
 import type { DelayDivision, DelayParams, MasterParams, ReverbParams } from '../audio/types';
+import { ChordBlendPanel } from './ChordBlendPanel';
 import { PrecisionSlider } from './PrecisionSlider';
 
 interface EffectsMasterPanelProps {
@@ -293,6 +295,19 @@ export const EffectsMasterPanel: React.FC<EffectsMasterPanelProps> = ({
             />
           </div>
         </div>
+      </div>
+
+      {/* 4. Optional Smooth Chord Blend (Decay, Transition Time, Blend %) */}
+      <div className="lg:col-span-3">
+        <ChordBlendPanel
+          chordBlend={master.chordBlend}
+          onChange={(updater) =>
+            onChangeMaster((prev) => ({
+              ...prev,
+              chordBlend: updater(prev.chordBlend ?? DEFAULT_CHORD_BLEND),
+            }))
+          }
+        />
       </div>
     </section>
   );

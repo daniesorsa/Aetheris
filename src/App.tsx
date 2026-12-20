@@ -39,6 +39,12 @@ import {
   transitionStartInstantRecording,
   transitionStartSequenceRecording,
 } from './audio/recordingStateMachine';
+import { DEFAULT_CHORD_BLEND } from './audio/chordBlend';
+import {
+  deleteSongFromLibrary,
+  fetchSongLibrary,
+  saveSongToLibrary,
+} from './audio/songLibrary';
 import {
   deleteUserPreset,
   loadLastStudioState,
@@ -50,6 +56,7 @@ import { registerTapTempo } from './audio/tapTempo';
 import type {
   AppMode,
   BaseQuality,
+  ChordBlendParams,
   CustomSoundPatch,
   LivePadPresetId,
   LiveSong,
@@ -57,6 +64,7 @@ import type {
   PresetDefinition,
   RecordingStatus,
   RootNote,
+  SongLibraryItem,
   SonicRole,
   StudioState,
   WorldChannelState,
@@ -213,6 +221,11 @@ export default function App() {
 
   // Live Worship Performance state
   const [liveSong, setLiveSong] = useState<LiveSong>(() => loadSavedLiveSong());
+  const [songLibrary, setSongLibrary] = useState<SongLibraryItem[]>([]);
+  const [activeSongId, setActiveSongId] = useState<string | null>(null);
+  const [isLoadingSongs, setIsLoadingSongs] = useState(false);
+  const [isSavingSong, setIsSavingSong] = useState(false);
+  const [songsBackendAvailable, setSongsBackendAvailable] = useState(true);
   const [activePadPreset, setActivePadPreset] = useState<LivePadPresetId | null>('sustractivo');
   const [loopSection, setLoopSection] = useState(false);
   const [baseActive, setBaseActive] = useState(false);
@@ -663,8 +676,11 @@ export default function App() {
   }, []);
 
   const handleLoadLiveSong = useCallback(
-    (song: LiveSong) => {
+    (song: LiveSong, songId?: string | null) => {
       setLiveSong(song);
+      if (songId !== undefined) {
+        setActiveSongId(songId);
+      }
       setBaseActive(false);
       // Sync global studio BPM & rootNote smoothly with loaded song
       setStudioState((prev) => ({
@@ -676,6 +692,68 @@ export default function App() {
         },
       }));
       showNotice(`Canción en vivo cargada: "${song.title}" (${song.key} · ${song.bpm} BPM).`);
+    },
+    [showNotice],
+  );
+
+  // Songs JSON Folder Library (/songs/*.json)
+  const refreshSongLibrary = useCallback(async () => {
+    setIsLoadingSongs(true);
+    try {
+      const { songs, backendAvailable } = await fetchSongLibrary();
+      setSongLibrary(songs);
+      setSongsBackendAvailable(backendAvailable);
+    } finally {
+      setIsLoadingSongs(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshSongLibrary();
+  }, [refreshSongLibrary]);
+
+  const handleSelectLibrarySong = useCallback(
+    (item: SongLibraryItem) => {
+      handleLoadLiveSong(item.song, item.id);
+    },
+    [handleLoadLiveSong],
+  );
+
+  const handleSaveSongToFolder = useCallback(
+    async (song: LiveSong, preferredId?: string) => {
+      setIsSavingSong(true);
+      try {
+        const { item, persistedToDisk } = await saveSongToLibrary(song, preferredId);
+        setSongLibrary((prev) => {
+          const next = [item, ...prev.filter((x) => x.id !== item.id)];
+          return next.sort((a, b) => a.song.title.localeCompare(b.song.title, 'es'));
+        });
+        setActiveSongId(item.id);
+        setSongsBackendAvailable(persistedToDisk);
+        showNotice(
+          persistedToDisk
+            ? `Guardado en carpeta: songs/${item.fileName}.`
+            : `Guardado en biblioteca local: ${item.fileName}.`,
+        );
+      } catch (err) {
+        showNotice(
+          err instanceof Error ? err.message : 'No se pudo guardar la canción en /songs.',
+        );
+      } finally {
+        setIsSavingSong(false);
+      }
+    },
+    [showNotice],
+  );
+
+  const handleDeleteLibrarySong = useCallback(
+    async (item: SongLibraryItem) => {
+      const { deleted, persistedToDisk } = await deleteSongFromLibrary(item.id);
+      if (deleted || !persistedToDisk) {
+        setSongLibrary((prev) => prev.filter((x) => x.id !== item.id));
+        setActiveSongId((curr) => (curr === item.id ? null : curr));
+        showNotice(`Canción eliminada: songs/${item.fileName}.`);
+      }
     },
     [showNotice],
   );
@@ -983,6 +1061,15 @@ export default function App() {
                 },
               }))
             }
+            onChangeChordBlend={(updater: (prev: ChordBlendParams) => ChordBlendParams) =>
+              setStudioState((prev) => ({
+                ...prev,
+                master: {
+                  ...prev.master,
+                  chordBlend: updater(prev.master.chordBlend ?? DEFAULT_CHORD_BLEND),
+                },
+              }))
+            }
             onChangeSmoothStopSec={(sec) =>
               setStudioState((prev) => ({
                 ...prev,
@@ -990,6 +1077,15 @@ export default function App() {
               }))
             }
             onResetChannel={handleResetSelectedChannel}
+            songLibrary={songLibrary}
+            activeSongId={activeSongId}
+            isLoadingSongs={isLoadingSongs}
+            isSavingSong={isSavingSong}
+            songsBackendAvailable={songsBackendAvailable}
+            onSelectLibrarySong={handleSelectLibrarySong}
+            onSaveSongToFolder={handleSaveSongToFolder}
+            onDeleteLibrarySong={handleDeleteLibrarySong}
+            onRefreshSongs={() => void refreshSongLibrary()}
           />
         ) : (
           <>

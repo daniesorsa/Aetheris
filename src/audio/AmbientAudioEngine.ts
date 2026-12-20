@@ -1,4 +1,9 @@
 import {
+  computeChordBlendEnvelope,
+  normalizeChordBlend,
+  selectBlendedPrevNotes,
+} from './chordBlend';
+import {
   buildBaseDroneVoicing,
   EXAMPLE_LIVE_SONG,
   getBeatsPerBar,
@@ -25,6 +30,7 @@ import { WORLD_ORDER } from './presets';
 import type {
   AppMode,
   BaseQuality,
+  ChordBlendParams,
   CustomSoundPatch,
   LiveSong,
   PlannedNoteEvent,
@@ -854,7 +860,12 @@ export class AmbientAudioEngine {
     duration: number,
     velocity = 0.72,
     trackActiveNode?: (node: AudioScheduledSourceNode) => void,
-    envelopeCaps?: { maxAttackSec?: number; maxReleaseSec?: number },
+    envelopeCaps?: {
+      maxAttackSec?: number;
+      maxReleaseSec?: number;
+      overrideAttackSec?: number;
+      overrideReleaseSec?: number;
+    },
   ): void {
     const strip = graph.customChannels.get(patch.id);
     if (!strip || midiNotes.length === 0) return;
@@ -865,16 +876,17 @@ export class AmbientAudioEngine {
     const voiceGain = ctx.createGain();
     voiceGain.connect(strip.input);
 
-    const a = Math.max(0.005, Math.min(6, adsr.attack));
+    const a = Math.max(0.005, Math.min(6, envelopeCaps?.overrideAttackSec ?? adsr.attack));
     const d = Math.max(0.03, Math.min(6, adsr.decay));
     const s = Math.max(0.001, Math.min(1, adsr.sustain));
-    const rawR = Math.max(0.06, Math.min(10, adsr.release));
+    const rawR = Math.max(0.06, Math.min(10, envelopeCaps?.overrideReleaseSec ?? adsr.release));
     const r =
       envelopeCaps?.maxReleaseSec !== undefined
         ? Math.min(rawR, Math.max(0.06, envelopeCaps.maxReleaseSec))
         : rawR;
 
-    const uncappedAttack = Math.min(a, Math.max(0.008, duration * 0.65));
+    const attackCapRatio = envelopeCaps?.overrideAttackSec !== undefined ? 0.92 : 0.65;
+    const uncappedAttack = Math.min(a, Math.max(0.008, duration * attackCapRatio));
     const effectiveAttack =
       envelopeCaps?.maxAttackSec !== undefined
         ? Math.min(uncappedAttack, Math.max(0.008, envelopeCaps.maxAttackSec))
@@ -969,7 +981,12 @@ export class AmbientAudioEngine {
     event: PlannedNoteEvent,
     channelState: WorldChannelState,
     trackActiveNode?: (node: AudioScheduledSourceNode) => void,
-    envelopeCaps?: { maxAttackSec?: number; maxReleaseSec?: number },
+    envelopeCaps?: {
+      maxAttackSec?: number;
+      maxReleaseSec?: number;
+      overrideAttackSec?: number;
+      overrideReleaseSec?: number;
+    },
   ): void {
     const { ctx } = graph;
     const targetInput = graph.channels[event.worldId].input;
@@ -993,16 +1010,23 @@ export class AmbientAudioEngine {
       customAttack?: number,
       customRelease?: number,
     ): number => {
-      const a = Math.max(0.005, Math.min(6, customAttack ?? adsr.attack));
+      const a = Math.max(
+        0.005,
+        Math.min(6, envelopeCaps?.overrideAttackSec ?? customAttack ?? adsr.attack),
+      );
       const d = Math.max(0.03, Math.min(6, adsr.decay));
       const s = Math.max(0.001, Math.min(1, adsr.sustain));
-      const rawR = Math.max(0.06, Math.min(10, customRelease ?? adsr.release));
+      const rawR = Math.max(
+        0.06,
+        Math.min(10, envelopeCaps?.overrideReleaseSec ?? customRelease ?? adsr.release),
+      );
       const r =
         envelopeCaps?.maxReleaseSec !== undefined
           ? Math.min(rawR, Math.max(0.06, envelopeCaps.maxReleaseSec))
           : rawR;
 
-      const uncappedAttack = Math.min(a, Math.max(0.008, dur * 0.65));
+      const attackCapRatio = envelopeCaps?.overrideAttackSec !== undefined ? 0.92 : 0.65;
+      const uncappedAttack = Math.min(a, Math.max(0.008, dur * attackCapRatio));
       const effectiveAttack =
         envelopeCaps?.maxAttackSec !== undefined
           ? Math.min(uncappedAttack, Math.max(0.008, envelopeCaps.maxAttackSec))
@@ -1449,6 +1473,89 @@ export class AmbientAudioEngine {
   }
 
   /**
+   * Optional Smooth Chord Blend bridge: carries the selected harmonic proportion (`blendPercent`)
+   * of the PREVIOUS chord's upper voices across the chord boundary, gently sweeping a warm
+   * low-pass filter downward over `decaySec` so chord changes melt almost imperceptibly.
+   */
+  public static triggerHarmonicBlendBridge(
+    graph: EngineGraph,
+    state: StudioState,
+    prevUpperNotes: readonly number[] | undefined,
+    nextUpperNotes: readonly number[],
+    blend: ChordBlendParams,
+    startTime: number,
+    trackActiveNode?: (node: AudioScheduledSourceNode) => void,
+  ): void {
+    const selection = selectBlendedPrevNotes(prevUpperNotes, nextUpperNotes, blend);
+    if (selection.notes.length === 0 || selection.gainScale <= 0.005) return;
+
+    const { ctx } = graph;
+    const start = Math.max(ctx.currentTime, startTime);
+    const decaySec = Math.max(0.5, Math.min(10, selection.decaySec));
+    const stopAt = start + decaySec + 0.06;
+
+    // Route through the loudest currently active sustained pad channel so the blend bridge
+    // inherits live pad tone, filters, EQ, and reverb sends seamlessly.
+    const roleMap = state.roleEnabled ?? createDefaultRoleEnabled();
+    const candidateWorlds: WorldId[] = [
+      'puerto_nubes',
+      'santuario_legado',
+      'varadero_cosmico',
+      'atrio_aero',
+    ];
+    let targetWorld: WorldId = 'puerto_nubes';
+    let bestVol = -1;
+    for (const wid of candidateWorlds) {
+      const ch = state.channels[wid];
+      const role = ch.role ?? getWorldRole(wid);
+      if (ch.enabled !== false && !ch.mute && roleMap[role] !== false && ch.volume > bestVol) {
+        bestVol = ch.volume;
+        targetWorld = wid;
+      }
+    }
+
+    const targetNode = bestVol > 0.05 ? graph.channels[targetWorld].input : graph.reverbInput;
+
+    const bridgeFilter = ctx.createBiquadFilter();
+    bridgeFilter.type = 'lowpass';
+    bridgeFilter.Q.setValueAtTime(0.65, start);
+    bridgeFilter.frequency.setValueAtTime(1950, start);
+    bridgeFilter.frequency.exponentialRampToValueAtTime(480, start + decaySec);
+
+    const bridgeGain = ctx.createGain();
+    const peak = (0.16 * selection.gainScale) / Math.sqrt(selection.notes.length);
+    bridgeGain.gain.setValueAtTime(0.0001, start);
+    bridgeGain.gain.linearRampToValueAtTime(Math.max(0.0003, peak), start + 0.045);
+    bridgeGain.gain.exponentialRampToValueAtTime(0.0001, start + decaySec);
+
+    bridgeFilter.connect(bridgeGain);
+    bridgeGain.connect(targetNode);
+
+    for (const midi of selection.notes) {
+      const freq = midiToFreq(Math.max(36, Math.min(96, midi)));
+      const oscA = ctx.createOscillator();
+      const oscB = ctx.createOscillator();
+      oscA.type = 'triangle';
+      oscB.type = 'sine';
+      oscA.frequency.setValueAtTime(freq, start);
+      oscB.frequency.setValueAtTime(freq, start);
+      oscA.detune.setValueAtTime(-6, start);
+      oscB.detune.setValueAtTime(6, start);
+
+      oscA.connect(bridgeFilter);
+      oscB.connect(bridgeFilter);
+      oscA.start(start);
+      oscB.start(start);
+      oscA.stop(stopAt);
+      oscB.stop(stopAt);
+      if (trackActiveNode) {
+        trackActiveNode(oscA);
+        trackActiveNode(oscB);
+      }
+    }
+  }
+
+  /**
    * 100% deterministic timeline scheduler for OfflineAudioContext export.
    */
   public static scheduleTimeline(
@@ -1467,9 +1574,58 @@ export class AmbientAudioEngine {
       customSounds,
     });
 
+    const blend = normalizeChordBlend(state.master.chordBlend);
     const timeline = planTimelineEvents(startTime, duration, state, seed, 0);
+    const sustainedWorlds = new Set<WorldId>([
+      'puerto_nubes',
+      'santuario_legado',
+      'varadero_cosmico',
+      'abismo_gigantes',
+      'matriz_blanca',
+    ]);
+
     for (const event of timeline.events) {
-      AmbientAudioEngine.triggerWorldVoice(graph, event, state.channels[event.worldId]);
+      const ch = state.channels[event.worldId];
+      if (blend.enabled && blend.blendPercent > 0 && sustainedWorlds.has(event.worldId)) {
+        const plan = computeChordBlendEnvelope(
+          blend,
+          ch.adsr.attack,
+          ch.adsr.release,
+          state.harmony.barsPerChord * 4,
+          event.duration,
+        );
+        if (plan) {
+          const isSub = event.worldId === 'abismo_gigantes';
+          AmbientAudioEngine.triggerWorldVoice(
+            graph,
+            {
+              ...event,
+              duration: event.duration + (isSub ? Math.min(0.35, plan.overlapHoldSec) : plan.overlapHoldSec),
+            },
+            ch,
+            undefined,
+            {
+              overrideAttackSec: plan.attackSec,
+              overrideReleaseSec: isSub ? Math.min(plan.releaseSec, 1.8) : plan.releaseSec,
+            },
+          );
+          continue;
+        }
+      }
+      AmbientAudioEngine.triggerWorldVoice(graph, event, ch);
+    }
+
+    if (blend.enabled && blend.blendPercent > 0 && timeline.chords.length > 1) {
+      for (let i = 1; i < timeline.chords.length; i++) {
+        AmbientAudioEngine.triggerHarmonicBlendBridge(
+          graph,
+          state,
+          timeline.chords[i - 1].midiNotes,
+          timeline.chords[i].midiNotes,
+          blend,
+          timeline.chords[i].startTime,
+        );
+      }
     }
 
     // Also include enabled custom patches in offline renders!
@@ -1491,13 +1647,24 @@ export class AmbientAudioEngine {
             );
           }
         } else {
+          const plan = computeChordBlendEnvelope(
+            blend,
+            patch.adsr.attack,
+            patch.adsr.release,
+            state.harmony.barsPerChord * 4,
+            cw.duration,
+          );
           AmbientAudioEngine.triggerCustomVoice(
             graph,
             patch,
             cw.midiNotes,
             cw.startTime,
-            cw.duration * 0.96,
+            plan ? cw.duration + plan.overlapHoldSec : cw.duration * 0.96,
             0.7,
+            undefined,
+            plan
+              ? { overrideAttackSec: plan.attackSec, overrideReleaseSec: plan.releaseSec }
+              : undefined,
           );
         }
       }
@@ -2091,6 +2258,15 @@ export class AmbientAudioEngine {
     });
 
     const lookaheadSec = Math.max(0.35, barDur * 0.35);
+    const blend = normalizeChordBlend(this.currentState.master.chordBlend);
+    const sustainedWorlds = new Set<WorldId>([
+      'puerto_nubes',
+      'santuario_legado',
+      'varadero_cosmico',
+      'abismo_gigantes',
+      'matriz_blanca',
+    ]);
+
     while (this.playStartTime + this.nextBarIndex * barDur < now + lookaheadSec) {
       const barStartTime = this.playStartTime + this.nextBarIndex * barDur;
       const timeline = planTimelineEvents(
@@ -2103,19 +2279,43 @@ export class AmbientAudioEngine {
 
       for (const ev of timeline.events) {
         if (ev.time >= barStartTime - 0.005 && ev.time < barStartTime + barDur - 0.005) {
+          const ch = this.currentState.channels[ev.worldId];
+          const plan =
+            blend.enabled && blend.blendPercent > 0 && sustainedWorlds.has(ev.worldId)
+              ? computeChordBlendEnvelope(
+                  blend,
+                  ch.adsr.attack,
+                  ch.adsr.release,
+                  barsPerChord * 4,
+                  ev.duration,
+                )
+              : null;
+          const isSub = ev.worldId === 'abismo_gigantes';
           AmbientAudioEngine.triggerWorldVoice(
             this.graph,
-            ev,
-            this.currentState.channels[ev.worldId],
+            plan
+              ? {
+                  ...ev,
+                  duration:
+                    ev.duration + (isSub ? Math.min(0.35, plan.overlapHoldSec) : plan.overlapHoldSec),
+                }
+              : ev,
+            ch,
             (node) => {
               this.activeNodes.add(node);
               node.onended = () => this.activeNodes.delete(node);
             },
+            plan
+              ? {
+                  overrideAttackSec: plan.attackSec,
+                  overrideReleaseSec: isSub ? Math.min(plan.releaseSec, 1.8) : plan.releaseSec,
+                }
+              : undefined,
           );
         }
       }
 
-      // Trigger custom sound patches along with the active chord in Studio mode
+      // Trigger custom sound patches & optional harmonic chord blend bridge in Studio mode
       const barChordIdx = Math.floor(this.nextBarIndex / barsPerChord) % steps.length;
       const barVoicing = buildChordVoicing(
         this.currentState.harmony.rootNote,
@@ -2123,6 +2323,27 @@ export class AmbientAudioEngine {
         steps[barChordIdx],
         3,
       );
+      if (blend.enabled && blend.blendPercent > 0 && this.nextBarIndex > 0 && this.nextBarIndex % barsPerChord === 0) {
+        const prevChordIdx = (barChordIdx - 1 + steps.length) % steps.length;
+        const prevVoicing = buildChordVoicing(
+          this.currentState.harmony.rootNote,
+          this.currentState.harmony.scale,
+          steps[prevChordIdx],
+          3,
+        );
+        AmbientAudioEngine.triggerHarmonicBlendBridge(
+          this.graph,
+          this.currentState,
+          prevVoicing.midiNotes,
+          barVoicing.midiNotes,
+          blend,
+          barStartTime,
+          (node) => {
+            this.activeNodes.add(node);
+            node.onended = () => this.activeNodes.delete(node);
+          },
+        );
+      }
       this.scheduleCustomPatchesForBar(
         barStartTime,
         barDur,
@@ -2232,6 +2453,7 @@ export class AmbientAudioEngine {
       const activeBarInChord = Math.floor((beatOffsetInChord + 0.001) / beatsPerBar);
 
       const parsed = parseAmericanChord(chordEntry.chord);
+      const prevUpperForBlend = this.livePrevUpperNotes ? [...this.livePrevUpperNotes] : undefined;
       const voiced = voiceLeadChord(parsed, this.livePrevUpperNotes, 60);
       if (isChordDownbeat) {
         this.livePrevUpperNotes = voiced.upperNotes;
@@ -2248,7 +2470,7 @@ export class AmbientAudioEngine {
         }
       }
 
-      // Schedule lush voice-led voices with adaptive short-chord attack/release when chordBeats <= 2
+      // Schedule lush voice-led voices with optional Smooth Chord Blend OR rigid structured changes
       this.scheduleLiveChordVoices(
         segStart,
         segDur,
@@ -2261,6 +2483,7 @@ export class AmbientAudioEngine {
         segmentBeats,
         globalBeatInBar,
         beatsPerBar,
+        prevUpperForBlend,
       );
 
       // Detect chord or section boundary (supports multi-chord AND 1-chord sections)
@@ -2439,6 +2662,7 @@ export class AmbientAudioEngine {
     segmentBeats: number,
     globalBeatInBar: number,
     beatsPerBar: number,
+    prevUpperNotes?: number[],
   ): void {
     if (!this.graph) return;
     const track = (node: AudioScheduledSourceNode) => {
@@ -2446,13 +2670,15 @@ export class AmbientAudioEngine {
       node.onended = () => this.activeNodes.delete(node);
     };
 
+    const blend = normalizeChordBlend(this.currentState.master.chordBlend);
+    const isBlendActive = blend.enabled && blend.blendPercent > 0;
     const isShortChord = chordBeats <= 2;
     const fullPool = [...upperNotes, ...upperNotes.map((n) => n + 12)];
 
     if (isChordDownbeat) {
       // Sustained pad, choir, drone & sub layers trigger once per chord.
-      // When chordBeats <= 2, apply temporary adaptive attack/release cap (<= 30% of chord duration)
-      // without mutating the user's configured channel ADSR parameters.
+      // When Smooth Chord Blend is ON, chords melt seamlessly using decay, transition time,
+      // and blend %. When OFF, changes stay crisp, rigid, and structured (with adaptive short-chord caps).
       const padLayers: { id: WorldId; midi: number; extra: number[]; vel: number }[] = [
         { id: 'puerto_nubes', midi: upperNotes[0], extra: upperNotes.slice(1, 4), vel: 0.74 },
         { id: 'santuario_legado', midi: upperNotes[0], extra: upperNotes.slice(1, 4), vel: 0.72 },
@@ -2463,19 +2689,35 @@ export class AmbientAudioEngine {
 
       for (const layer of padLayers) {
         const ch = this.currentState.channels[layer.id];
-        const caps = isShortChord
+        const isSub = layer.id === 'abismo_gigantes';
+        const blendPlan = isBlendActive
+          ? computeChordBlendEnvelope(blend, ch.adsr.attack, ch.adsr.release, chordBeats, chordDur)
+          : null;
+
+        const caps = blendPlan
           ? {
-              maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur),
-              maxReleaseSec: computeAdaptiveReleaseSec(ch.adsr.release, chordBeats, chordDur),
+              overrideAttackSec: blendPlan.attackSec,
+              overrideReleaseSec: isSub
+                ? Math.min(blendPlan.releaseSec, 1.8)
+                : blendPlan.releaseSec,
             }
-          : undefined;
+          : isShortChord
+            ? {
+                maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur),
+                maxReleaseSec: computeAdaptiveReleaseSec(ch.adsr.release, chordBeats, chordDur),
+              }
+            : undefined;
+
+        const voiceDur = blendPlan
+          ? chordDur + (isSub ? Math.min(0.35, blendPlan.overlapHoldSec) : blendPlan.overlapHoldSec)
+          : chordDur * (isShortChord ? 1.0 : 1.02);
 
         AmbientAudioEngine.triggerWorldVoice(
           this.graph,
           {
             worldId: layer.id,
             time: segStart,
-            duration: chordDur * (isShortChord ? 1.0 : 1.02),
+            duration: voiceDur,
             midi: layer.midi,
             extraNotes: layer.extra,
             velocity: layer.vel,
@@ -2485,6 +2727,18 @@ export class AmbientAudioEngine {
           ch,
           track,
           caps,
+        );
+      }
+
+      if (isBlendActive && prevUpperNotes && prevUpperNotes.length > 0) {
+        AmbientAudioEngine.triggerHarmonicBlendBridge(
+          this.graph,
+          this.currentState,
+          prevUpperNotes,
+          upperNotes,
+          blend,
+          segStart,
+          track,
         );
       }
     }
@@ -2517,9 +2771,14 @@ export class AmbientAudioEngine {
       // Atrio Aero (Y2K Rhodes) on chord downbeat & bar beats 1 / 3
       if (isDownbeat || barPos === 0 || barPos === 2) {
         const ch = this.currentState.channels.atrio_aero;
-        const caps = isShortChord
+        const caps = isShortChord && !isBlendActive
           ? { maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur) }
-          : undefined;
+          : isBlendActive
+            ? {
+                overrideAttackSec: Math.min(0.45, Math.max(ch.adsr.attack, blend.transitionTimeSec * 0.14 * (blend.blendPercent / 100))),
+                overrideReleaseSec: Math.max(ch.adsr.release, blend.decaySec * 0.65),
+              }
+            : undefined;
         AmbientAudioEngine.triggerWorldVoice(
           this.graph,
           {
@@ -2541,9 +2800,14 @@ export class AmbientAudioEngine {
       // Margen de Tinta (Minimalist Piano) on chord downbeat or bar downbeat
       if (isDownbeat || barPos === 0) {
         const ch = this.currentState.channels.margen_tinta;
-        const caps = isShortChord
+        const caps = isShortChord && !isBlendActive
           ? { maxAttackSec: computeAdaptiveAttackSec(ch.adsr.attack, chordBeats, chordDur) }
-          : undefined;
+          : isBlendActive
+            ? {
+                overrideAttackSec: Math.min(0.32, Math.max(ch.adsr.attack, blend.transitionTimeSec * 0.1 * (blend.blendPercent / 100))),
+                overrideReleaseSec: Math.max(ch.adsr.release, blend.decaySec * 0.7),
+              }
+            : undefined;
         AmbientAudioEngine.triggerWorldVoice(
           this.graph,
           {
@@ -2587,16 +2851,17 @@ export class AmbientAudioEngine {
       node.onended = () => this.activeNodes.delete(node);
     };
     const isShortChord = chordBeats <= 2;
+    const blend = normalizeChordBlend(this.currentState.master.chordBlend);
+    const isBlendActive = blend.enabled && blend.blendPercent > 0;
 
     for (const patch of this.customSounds) {
-      const caps = isShortChord
-        ? {
-            maxAttackSec: computeAdaptiveAttackSec(patch.adsr.attack, chordBeats, chordDur),
-            maxReleaseSec: computeAdaptiveReleaseSec(patch.adsr.release, chordBeats, chordDur),
-          }
-        : undefined;
-
       if (patch.role === 'arpegio' || patch.role === 'melodico') {
+        const caps = isShortChord
+          ? {
+              maxAttackSec: computeAdaptiveAttackSec(patch.adsr.attack, chordBeats, chordDur),
+              maxReleaseSec: computeAdaptiveReleaseSec(patch.adsr.release, chordBeats, chordDur),
+            }
+          : undefined;
         const steps = Math.max(1, Math.min(4, Math.round(chordBeats)));
         const subDur = segDur / steps;
         for (let i = 0; i < steps; i++) {
@@ -2613,12 +2878,26 @@ export class AmbientAudioEngine {
           );
         }
       } else if (isChordDownbeat) {
+        const blendPlan = isBlendActive
+          ? computeChordBlendEnvelope(blend, patch.adsr.attack, patch.adsr.release, chordBeats, chordDur)
+          : null;
+        const caps = blendPlan
+          ? {
+              overrideAttackSec: blendPlan.attackSec,
+              overrideReleaseSec: blendPlan.releaseSec,
+            }
+          : isShortChord
+            ? {
+                maxAttackSec: computeAdaptiveAttackSec(patch.adsr.attack, chordBeats, chordDur),
+                maxReleaseSec: computeAdaptiveReleaseSec(patch.adsr.release, chordBeats, chordDur),
+              }
+            : undefined;
         AmbientAudioEngine.triggerCustomVoice(
           this.graph,
           patch,
           chordNotes,
           segStart,
-          chordDur * (isShortChord ? 1.0 : 1.02),
+          blendPlan ? chordDur + blendPlan.overlapHoldSec : chordDur * (isShortChord ? 1.0 : 1.02),
           0.7,
           track,
           caps,
