@@ -1,7 +1,12 @@
+import { invoke } from '@tauri-apps/api/core';
 import { formatLiveSongJson, parseLiveSongJson } from './chordsParser';
 import type { LiveSong, SongLibraryItem } from './types';
 
 const LOCAL_SONGS_STORAGE_KEY = 'aetheris_local_songs_folder_v1';
+
+function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
 
 /**
  * Strips accents and unsafe characters to produce a clean, filesystem-safe JSON filename slug.
@@ -153,38 +158,59 @@ function mergeFallbackLibrary(): SongLibraryItem[] {
   return Array.from(map.values()).sort((a, b) => a.song.title.localeCompare(b.song.title, 'es'));
 }
 
+type RawBackendSongEntry = {
+  id: string;
+  fileName: string;
+  song: unknown;
+  updatedAt?: string;
+};
+
+function parseBackendSongEntries(entries: readonly RawBackendSongEntry[]): SongLibraryItem[] {
+  const items: SongLibraryItem[] = [];
+  for (const rawItem of entries) {
+    const { song } = parseLiveSongJson(JSON.stringify(rawItem.song));
+    if (song) {
+      items.push({
+        id: rawItem.id,
+        fileName: rawItem.fileName,
+        song,
+        source: 'folder',
+        updatedAt: rawItem.updatedAt,
+      });
+    }
+  }
+  items.sort((a, b) => a.song.title.localeCompare(b.song.title, 'es'));
+  return items;
+}
+
 export async function fetchSongLibrary(): Promise<{
   songs: SongLibraryItem[];
   backendAvailable: boolean;
 }> {
+  if (isTauriRuntime()) {
+    try {
+      const data = await invoke<{ songs?: RawBackendSongEntry[] }>('list_songs');
+      return {
+        songs: parseBackendSongEntries(data.songs ?? []),
+        backendAvailable: true,
+      };
+    } catch {
+      return { songs: mergeFallbackLibrary(), backendAvailable: false };
+    }
+  }
+
   try {
     const res = await fetch('/api/songs', {
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = (await res.json()) as {
-      songs?: Array<{
-        id: string;
-        fileName: string;
-        song: unknown;
-        updatedAt?: string;
-      }>;
+      songs?: RawBackendSongEntry[];
     };
-    const items: SongLibraryItem[] = [];
-    for (const rawItem of data.songs ?? []) {
-      const { song } = parseLiveSongJson(JSON.stringify(rawItem.song));
-      if (song) {
-        items.push({
-          id: rawItem.id,
-          fileName: rawItem.fileName,
-          song,
-          source: 'folder',
-          updatedAt: rawItem.updatedAt,
-        });
-      }
-    }
-    items.sort((a, b) => a.song.title.localeCompare(b.song.title, 'es'));
-    return { songs: items, backendAvailable: true };
+    return {
+      songs: parseBackendSongEntries(data.songs ?? []),
+      backendAvailable: true,
+    };
   } catch {
     return { songs: mergeFallbackLibrary(), backendAvailable: false };
   }
@@ -196,6 +222,37 @@ export async function saveSongToLibrary(
 ): Promise<{ item: SongLibraryItem; persistedToDisk: boolean }> {
   const slug = slugifySongFileName(preferredId || song.title);
   const serialized = JSON.parse(formatLiveSongJson(song));
+
+  if (isTauriRuntime()) {
+    try {
+      const data = await invoke<{ item: RawBackendSongEntry }>('save_song', {
+        id: slug,
+        song: serialized,
+      });
+      const { song: normalized } = parseLiveSongJson(JSON.stringify(data.item.song));
+      return {
+        item: {
+          id: data.item.id,
+          fileName: data.item.fileName,
+          song: normalized ?? song,
+          source: 'folder',
+          updatedAt: data.item.updatedAt,
+        },
+        persistedToDisk: true,
+      };
+    } catch {
+      const item: SongLibraryItem = {
+        id: slug,
+        fileName: `${slug}.json`,
+        song,
+        source: 'local',
+        updatedAt: new Date().toISOString(),
+      };
+      const existing = loadLocalFallbackSongs().filter((x) => x.id !== slug);
+      saveLocalFallbackSongs([item, ...existing]);
+      return { item, persistedToDisk: false };
+    }
+  }
 
   try {
     const res = await fetch('/api/songs', {
@@ -214,7 +271,7 @@ export async function saveSongToLibrary(
       throw new Error(errData.error || `Error ${res.status}`);
     }
     const data = (await res.json()) as {
-      item: { id: string; fileName: string; song: unknown; updatedAt?: string };
+      item: RawBackendSongEntry;
     };
     const { song: normalized } = parseLiveSongJson(JSON.stringify(data.item.song));
     return {
@@ -246,6 +303,19 @@ export async function deleteSongFromLibrary(
   id: string,
 ): Promise<{ deleted: boolean; persistedToDisk: boolean }> {
   const safeId = slugifySongFileName(id);
+
+  if (isTauriRuntime()) {
+    try {
+      await invoke<{ deletedId: string }>('delete_song', { id: safeId });
+      return { deleted: true, persistedToDisk: true };
+    } catch {
+      const existing = loadLocalFallbackSongs();
+      const filtered = existing.filter((x) => x.id !== safeId);
+      saveLocalFallbackSongs(filtered);
+      return { deleted: existing.length !== filtered.length, persistedToDisk: false };
+    }
+  }
+
   try {
     const res = await fetch(`/api/songs/${encodeURIComponent(safeId)}`, {
       method: 'DELETE',
